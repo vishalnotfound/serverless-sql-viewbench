@@ -23,7 +23,11 @@
       <div class="side-section">
         <label class="dropzone" id="dropzone">
           <input type="file" id="file-input" accept=".sql,.txt,.dump">
-          <strong>Drop a .sql dump</strong><br>or click to browse
+          <strong>Drop a .sql dump</strong><br>opened in place, never uploaded
+        </label>
+        <label class="upload-link">
+          <input type="file" id="upload-input" accept=".sql,.txt,.dump">
+          or upload a copy to the server
         </label>
       </div>
 
@@ -44,6 +48,11 @@
           <button class="tab" data-view="diagram">Diagram</button>
         </div>
       </header>
+
+      <div class="scan" id="scan" hidden>
+        <div class="scan-track"><div class="scan-fill" id="scan-fill"></div></div>
+        <div class="scan-text" id="scan-text"></div>
+      </div>
 
       <section class="content" id="content">
         <div class="pane active" id="pane-welcome">
@@ -145,6 +154,7 @@
   </div>
 
   <div class="toasts" id="toasts"></div>
+  <script src="/static/sources.js"></script>
   <script src="/static/app.js"></script>
 </body>
 </html>

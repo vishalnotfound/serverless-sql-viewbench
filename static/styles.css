@@ -361,3 +361,35 @@ button, input, select { font: inherit; color: inherit; }
   .sidebar { width: 200px; flex-basis: 200px; }
   .stats { display: none; }
 }
+
+/* ---------- local files and scan progress ---------- */
+
+.upload-link {
+  display: block;
+  margin-top: 8px;
+  text-align: center;
+  font-size: 11.5px;
+  color: var(--faint);
+  cursor: pointer;
+}
+.upload-link:hover { color: var(--muted); text-decoration: underline; }
+.upload-link input { display: none; }
+
+.group-label {
+  font-size: 10px;
+  letter-spacing: .08em;
+  text-transform: uppercase;
+  color: var(--faint);
+  padding: 10px 10px 4px;
+  font-weight: 600;
+}
+
+.scan {
+  padding: 8px 18px 10px;
+  border-bottom: 1px solid var(--border-soft);
+  background: var(--panel);
+  flex: 0 0 auto;
+}
+.scan-track { height: 4px; background: var(--panel-3); border-radius: 3px; overflow: hidden; }
+.scan-fill { height: 100%; width: 0; background: var(--accent); transition: width .2s linear; }
+.scan-text { margin-top: 6px; font-size: 11.5px; color: var(--muted); font-family: var(--mono); }

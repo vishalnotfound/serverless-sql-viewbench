@@ -3,7 +3,9 @@
   "use strict";
 
   var state = {
-    files: [],
+    files: [],         // dumps stored on the server
+    local: [],         // files opened from this machine, never uploaded
+    source: null,      // ServerSource or LocalSource
     file: null,
     schema: null,
     table: null,
@@ -11,6 +13,7 @@
     pageSize: 50,
     query: "",
     view: "tables",
+    scanning: false,
     booting: true,
   };
 
@@ -135,37 +138,77 @@
 
   function renderStats() {
     if (!state.schema) { $("stats").innerHTML = ""; return; }
+    var schema = state.schema;
+    var uncounted = (schema.tables || []).some(function (table) {
+      return table.row_count === null || table.row_count === undefined;
+    });
+
+    // Rows are only claimed once they have actually been counted; until then
+    // report the data size, which is known from the index pass.
+    var middle;
+    if (!uncounted) {
+      middle = "<span><b>" + num(schema.row_count) + "</b> rows</span>";
+    } else {
+      var dataBytes = (schema.tables || []).reduce(function (sum, table) {
+        return sum + (table.data_bytes || 0);
+      }, 0);
+      middle = "<span><b>" + bytes(dataBytes) + "</b> of rows</span>";
+    }
+
     $("stats").innerHTML =
-      "<span><b>" + num(state.schema.table_count) + "</b> tables</span>" +
-      "<span><b>" + num(state.schema.row_count) + "</b> rows</span>" +
-      "<span><b>" + num(state.schema.relations.length) + "</b> relations</span>";
+      "<span><b>" + num(schema.table_count) + "</b> tables</span>" +
+      middle +
+      "<span><b>" + num(schema.relations.length) + "</b> relations</span>";
   }
 
   // ---------------------------------------------------------------- files
 
+  function matches(name, filter) {
+    return !filter || name.toLowerCase().indexOf(filter) !== -1;
+  }
+
+  function fileRow(name, size, kind, active, extra) {
+    return '<div class="file' + (active ? " active" : "") + '" data-kind="' + kind +
+      '" data-name="' + esc(name) + '">' +
+      '<div class="file-body">' +
+      '<div class="file-name">' + esc(name) + "</div>" +
+      '<div class="file-meta">' + bytes(size) + (extra ? " &middot; " + extra : "") + "</div>" +
+      "</div>" +
+      (kind === "server"
+        ? '<button class="file-del" data-del="' + esc(name) + '" title="Delete">&times;</button>'
+        : '<button class="file-del" data-close="' + esc(name) + '" title="Close">&times;</button>') +
+      "</div>";
+  }
+
   function renderFiles() {
     var filter = $("file-filter").value.trim().toLowerCase();
     var list = $("file-list");
-    var visible = state.files.filter(function (file) {
-      return !filter || file.name.toLowerCase().indexOf(filter) !== -1;
-    });
+    var html = "";
 
-    if (!visible.length) {
-      list.innerHTML = '<div class="loading">' +
-        (state.files.length ? "No match." : "No dumps yet.") + "</div>";
-      return;
+    var local = state.local.filter(function (entry) { return matches(entry.name, filter); });
+    if (local.length) {
+      html += '<div class="group-label">On this machine</div>';
+      html += local.map(function (entry) {
+        var active = state.source && state.source.kind === "local" && state.file === entry.name;
+        return fileRow(entry.name, entry.size, "local", active,
+          entry.scanned ? "" : "indexing");
+      }).join("");
     }
 
-    list.innerHTML = visible.map(function (file) {
-      return '<div class="file' + (file.name === state.file ? " active" : "") +
-        '" data-name="' + esc(file.name) + '">' +
-        '<div class="file-body">' +
-        '<div class="file-name">' + esc(file.name) + "</div>" +
-        '<div class="file-meta">' + bytes(file.size) + "</div>" +
-        "</div>" +
-        '<button class="file-del" data-del="' + esc(file.name) + '" title="Delete">&times;</button>' +
-        "</div>";
-    }).join("");
+    var server = state.files.filter(function (file) { return matches(file.name, filter); });
+    if (server.length) {
+      if (local.length) html += '<div class="group-label">On the server</div>';
+      html += server.map(function (file) {
+        var active = state.source && state.source.kind === "server" && state.file === file.name;
+        return fileRow(file.name, file.size, "server", active, "");
+      }).join("");
+    }
+
+    if (!html) {
+      html = '<div class="loading">' +
+        (state.files.length || state.local.length ? "No match." : "No dumps yet.") + "</div>";
+    }
+    list.innerHTML = html;
   }
 
   async function loadFiles() {
@@ -195,16 +238,7 @@
     if (!confirm("Delete " + name + "?")) return;
     try {
       await api("/api/files/" + encodeURIComponent(name), { method: "DELETE" });
-      if (state.file === name) {
-        state.file = null;
-        state.schema = null;
-        state.table = null;
-        $("tabs").hidden = true;
-        showPane("welcome");
-        renderCrumbs();
-        renderStats();
-        writeHash();
-      }
+      if (state.source && state.source.kind === "server" && state.file === name) clearView();
       await loadFiles();
       toast(name + " deleted", "success");
     } catch (error) {
@@ -214,27 +248,127 @@
 
   // ---------------------------------------------------------------- schema
 
-  async function selectFile(name, keepView) {
-    state.file = name;
+  function setScanProgress(schema) {
+    var bar = $("scan");
+    if (!schema || !schema.partial) {
+      bar.hidden = true;
+      state.scanning = false;
+      return;
+    }
+    state.scanning = true;
+    bar.hidden = false;
+    var percent = schema.total ? Math.min(100, (schema.scanned / schema.total) * 100) : 0;
+    $("scan-fill").style.width = percent.toFixed(1) + "%";
+    $("scan-text").textContent = "Indexing " + percent.toFixed(0) + "% · " +
+      schema.table_count + " tables found · " + bytes(schema.scanned) + " of " + bytes(schema.total);
+  }
+
+  // Applies a schema snapshot, which for a local file arrives repeatedly as the
+  // scan discovers more tables.
+  function applySchema(schema) {
+    state.schema = schema;
+    setScanProgress(schema);
+    renderStats();
+    renderTables();
+    if (state.view === "diagram") erd.rerender();
+  }
+
+  async function openSource(source, keepView) {
+    if (state.source && state.source !== source) state.source.close();
+    state.source = source;
+    state.file = source.name;
     state.table = null;
     state.schema = null;
+    state.query = "";
     renderFiles();
     renderCrumbs();
     $("tabs").hidden = false;
-    $("table-rows").innerHTML = '<tr><td colspan="4" class="loading">Parsing dump...</td></tr>';
+    $("table-rows").innerHTML = '<tr><td colspan="4" class="loading">Reading dump…</td></tr>';
     if (!keepView) setView("tables");
 
     try {
-      state.schema = await api("/api/files/" + encodeURIComponent(name) + "/schema");
+      var schema = await source.schema();
     } catch (error) {
       toast("Could not read dump: " + error.message, "error");
       $("table-rows").innerHTML = '<tr><td colspan="4" class="loading">Failed to parse.</td></tr>';
       return;
     }
-    renderStats();
-    renderTables();
+    if (state.source !== source) return;          // another file was opened
+    state.local.forEach(function (entry) {
+      if (entry.name === source.name) entry.scanned = true;
+    });
+    applySchema(schema);
     erd.reset();
     if (state.view === "diagram") erd.render();
+    renderFiles();
+  }
+
+  function selectFile(name, keepView) {
+    return openSource(new window.Sources.ServerSource(name), keepView);
+  }
+
+  function clearView() {
+    if (state.source) state.source.close();
+    state.source = null;
+    state.file = null;
+    state.schema = null;
+    state.table = null;
+    $("tabs").hidden = true;
+    $("scan").hidden = true;
+    showPane("welcome");
+    renderCrumbs();
+    renderStats();
+    writeHash();
+  }
+
+  function closeLocal(name) {
+    state.local = state.local.filter(function (entry) { return entry.name !== name; });
+    if (state.source && state.source.kind === "local" && state.file === name) clearView();
+    renderFiles();
+  }
+
+  function openLocalFile(file) {
+    var existing = null;
+    state.local.forEach(function (entry) {
+      if (entry.name === file.name && entry.size === file.size) existing = entry;
+    });
+    if (!existing) {
+      existing = { name: file.name, size: file.size, file: file, scanned: false };
+      state.local.push(existing);
+    } else {
+      existing.file = file;
+      existing.scanned = false;
+    }
+
+    var source = new window.Sources.LocalSource(file, {
+      onProgress: function (schema) {
+        if (state.source === source) applySchema(schema);
+      },
+      onIndexProgress: function (message) {
+        if (state.source === source && state.table === message.table) {
+          $("row-summary").textContent = "counting… " + num(message.rows) + " rows so far";
+        }
+      },
+      onSearchProgress: function (message) {
+        if (state.source === source) {
+          $("row-summary").textContent = "searching " +
+            ((message.scanned / message.total) * 100).toFixed(0) + "% · " +
+            num(message.found) + " found";
+        }
+      },
+      onError: function (text) { toast("Worker error: " + text, "error"); },
+    });
+    return openSource(source);
+  }
+
+  /* A local dump has no row count until that table has been indexed, so show
+   * the data size instead of a number the app has not actually counted. */
+  function rowCountLabel(table) {
+    if (table.row_count !== null && table.row_count !== undefined) return num(table.row_count);
+    if (table.data_bytes) {
+      return '<span title="not counted yet" style="color:var(--faint)">' + bytes(table.data_bytes) + "</span>";
+    }
+    return '<span style="color:var(--faint)">&mdash;</span>';
   }
 
   function renderTables() {
@@ -266,7 +400,7 @@
         '<td><div class="tname"><span class="dot"></span>' + esc(table.name) + "</div></td>" +
         "<td>" + (keys || '<span style="color:var(--faint)">&mdash;</span>') + "</td>" +
         '<td class="num">' + num(table.column_count) + "</td>" +
-        '<td class="num">' + num(table.row_count) + "</td>" +
+        '<td class="num">' + rowCountLabel(table) + "</td>" +
         "</tr>";
     }).join("");
   }
@@ -285,27 +419,52 @@
   }
 
   async function openTable(name, page) {
+    var source = state.source;
+    if (!source) return;
     state.table = name;
     state.page = page || 1;
     showPane("data");
     renderCrumbs();
     writeHash();
 
-    var url = "/api/files/" + encodeURIComponent(state.file) +
-      "/tables/" + encodeURIComponent(name) +
-      "?page=" + state.page + "&page_size=" + state.pageSize +
-      (state.query ? "&q=" + encodeURIComponent(state.query) : "");
-
     var data;
+    progress(true);
     try {
-      data = await api(url);
+      data = await source.rows(name, state.page, state.pageSize, state.query);
     } catch (error) {
       toast("Could not read table: " + error.message, "error");
       return;
+    } finally {
+      progress(false);
     }
-    if (state.table !== name) return; // a newer request won
+    if (state.table !== name || state.source !== source) return;   // a newer request won
     state.current = data;
     renderGrid(data);
+    countInBackground(source, name);
+  }
+
+  /* A local table has no exact row count until its own data has been walked.
+   * That runs once per table, in the worker, while the first page is on screen. */
+  function countInBackground(source, name) {
+    if (source.kind !== "local") return;
+    var table = null;
+    (state.schema.tables || []).forEach(function (entry) {
+      if (entry.name === name) table = entry;
+    });
+    if (!table || table.row_count !== null || table.counting) return;
+    table.counting = true;
+
+    source.index(name).then(function (result) {
+      table.counting = false;
+      if (!result) return;
+      table.row_count = result.row_count;
+      table.indexed = true;
+      renderTables();
+      renderStats();
+      if (state.table === name && state.source === source && !state.query) {
+        openTable(name, state.page);      // redraw with exact totals
+      }
+    }).catch(function () { table.counting = false; });
   }
 
   function renderGrid(data) {
@@ -339,13 +498,27 @@
       }).join("");
     }
 
-    var first = data.total_rows ? offset + 1 : 0;
-    var last = Math.min(offset + data.page_size, data.total_rows);
-    $("row-summary").textContent = first + "-" + last + " of " + num(data.total_rows) +
-      (data.filtered ? " matched" : " rows");
-    $("page-label").textContent = "Page " + data.page + " / " + data.total_pages;
+    var first = data.rows.length ? offset + 1 : 0;
+    var last = offset + data.rows.length;
+    var summary;
+    if (data.total_rows !== null && data.total_rows !== undefined) {
+      summary = first + "-" + last + " of " + num(data.total_rows) +
+        (data.capped ? "+" : "") + (data.filtered ? " matched" : " rows");
+    } else if (state.scanning) {
+      // Mid-scan an estimate only covers the bytes seen so far, so don't quote one.
+      summary = first + "-" + last + " · indexing…";
+    } else if (data.estimated_rows) {
+      summary = first + "-" + last + " of ~" + num(data.estimated_rows) + " rows · counting…";
+    } else {
+      summary = first + "-" + last;
+    }
+    $("row-summary").textContent = summary;
+
+    $("page-label").textContent = "Page " + data.page +
+      (data.total_pages ? " / " + data.total_pages : "");
     $("page-first").disabled = $("page-prev").disabled = data.page <= 1;
-    $("page-next").disabled = $("page-last").disabled = data.page >= data.total_pages;
+    $("page-next").disabled = !data.has_more;
+    $("page-last").disabled = !data.total_pages || data.page >= data.total_pages;
     $("grid-wrap").scrollTop = 0;
   }
 
@@ -825,6 +998,12 @@
 
   function bind() {
     $("file-input").addEventListener("change", function (event) {
+      var file = event.target.files[0];
+      event.target.value = "";
+      if (file) openLocalFile(file);
+    });
+
+    $("upload-input").addEventListener("change", function (event) {
       upload(event.target.files[0]);
       event.target.value = "";
     });
@@ -842,19 +1021,36 @@
         zone.classList.remove("over");
       });
     });
+    // Dropping a file opens it in place; it is never sent anywhere.
     zone.addEventListener("drop", function (event) {
-      if (event.dataTransfer.files.length) upload(event.dataTransfer.files[0]);
+      if (event.dataTransfer.files.length) openLocalFile(event.dataTransfer.files[0]);
     });
     window.addEventListener("dragover", function (event) { event.preventDefault(); });
-    window.addEventListener("drop", function (event) { event.preventDefault(); });
+    window.addEventListener("drop", function (event) {
+      event.preventDefault();
+      if (event.dataTransfer && event.dataTransfer.files.length) {
+        openLocalFile(event.dataTransfer.files[0]);
+      }
+    });
 
     $("file-filter").addEventListener("input", renderFiles);
 
     $("file-list").addEventListener("click", function (event) {
       var del = event.target.closest("[data-del]");
       if (del) { event.stopPropagation(); remove(del.dataset.del); return; }
+      var close = event.target.closest("[data-close]");
+      if (close) { event.stopPropagation(); closeLocal(close.dataset.close); return; }
       var file = event.target.closest(".file");
-      if (file) selectFile(file.dataset.name);
+      if (!file) return;
+      if (file.dataset.kind === "local") {
+        var entry = null;
+        state.local.forEach(function (item) {
+          if (item.name === file.dataset.name) entry = item;
+        });
+        if (entry) openLocalFile(entry.file);
+      } else {
+        selectFile(file.dataset.name);
+      }
     });
 
     $("tabs").addEventListener("click", function (event) {
@@ -886,7 +1082,7 @@
     $("page-prev").addEventListener("click", function () { openTable(state.table, state.page - 1); });
     $("page-next").addEventListener("click", function () { openTable(state.table, state.page + 1); });
     $("page-last").addEventListener("click", function () {
-      openTable(state.table, state.current ? state.current.total_pages : 1);
+      openTable(state.table, (state.current && state.current.total_pages) || 1);
     });
     $("page-size").addEventListener("change", function (event) {
       state.pageSize = parseInt(event.target.value, 10);
