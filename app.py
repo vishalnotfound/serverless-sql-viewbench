@@ -18,6 +18,14 @@ app = FastAPI(title="SQL Dump Viewbench", docs_url="/api/docs", redoc_url=None)
 app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 templates = Jinja2Templates(directory=str(TEMPLATES_DIR))
 
+
+def asset(name: str) -> str:
+    """URL of a static file, stamped so browsers never reuse an outdated copy."""
+    return f"/static/{name}?v={(STATIC_DIR / name).stat().st_mtime_ns}"
+
+
+templates.env.globals["asset"] = asset
+
 app.include_router(files_router)
 app.include_router(tables_router)
 
