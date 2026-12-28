@@ -10,11 +10,7 @@ const fs = require("fs");
 const path = require("path");
 
 const BASE = process.argv[2] || "http://127.0.0.1:8811";
-const CHROME = process.env.CHROME_PATH || path.join(
-  process.env.USERPROFILE || process.env.HOME,
-  "AppData/Local/ms-playwright/chromium-1234/chrome-win64/chrome.exe"
-);
-const PLAYWRIGHT = process.env.PLAYWRIGHT_PATH || "playwright-core";
+const PLAYWRIGHT = process.env.PLAYWRIGHT_PATH || "playwright";
 const FIXTURES = path.join(__dirname, "fixtures");
 const PAGE = 100;
 
@@ -65,7 +61,7 @@ window.run = function (pageSize) {
 
 (async () => {
   const { chromium } = require(PLAYWRIGHT);
-  const browser = await chromium.launch({ executablePath: CHROME });
+  const browser = await chromium.launch();
   const page = await browser.newPage();
   const errors = [];
   page.on("pageerror", e => errors.push(e.message));

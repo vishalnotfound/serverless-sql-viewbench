@@ -7,6 +7,16 @@ venv/
 .DS_Store
 Thumbs.db
 
+# Node tooling for the parity test (package.json and the lockfile stay tracked).
+node_modules/
+
+# Parity test output.
+py.json
+js.json
+
+# Local scratch scripts. testgpt.py holds an API key: never commit it.
+testgpt.py
+
 # Uploaded dumps stay local; the checked-in sample is the exception.
 sql/*
 !sql/sample.sql

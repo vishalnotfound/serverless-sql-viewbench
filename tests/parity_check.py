@@ -42,9 +42,9 @@ def walk(path, left, right, out: list[str]) -> None:
 
 
 def main() -> int:
-    with open(sys.argv[1], encoding="utf-8") as handle:
+    with open(sys.argv[1], encoding="utf-8-sig") as handle:
         python_side = json.load(handle)
-    with open(sys.argv[2], encoding="utf-8") as handle:
+    with open(sys.argv[2], encoding="utf-8-sig") as handle:
         js_side = json.load(handle)
 
     differences: list[str] = []
