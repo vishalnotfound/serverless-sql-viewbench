@@ -1,137 +1,205 @@
 <!DOCTYPE html>
 <html lang="en">
+
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#ffffff">
   <title>SQL Dump Viewbench</title>
-  <link rel="stylesheet" href="/static/styles.css">
-  <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><text y='26' font-size='26'>&#128202;</text></svg>">
+  <script>
+    // Before first paint, so neither the theme nor the sidebar flashes.
+    (function () {
+      var root = document.documentElement, night = null, side = null;
+      try {
+        night = localStorage.getItem("viewbench-night");
+        side = localStorage.getItem("viewbench-sidebar");
+      } catch (e) {}
+      if (night === null) night = matchMedia("(prefers-color-scheme: dark)").matches ? "1" : "0";
+      root.classList.toggle("night", night === "1");
+      root.classList.toggle("side-closed", matchMedia("(max-width: 760px)").matches || side === "closed");
+    })();
+  </script>
+  <link rel="stylesheet" href="{{ asset('styles.css') }}">
+  <link rel="icon"
+    href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><rect width='32' height='32' rx='4' fill='%23171a20'/><path d='M8 11h16M8 16h16M8 21h10' stroke='white' stroke-width='2' stroke-linecap='round'/></svg>">
 </head>
-<body>
-  <div class="bar" id="progress"></div>
 
-  <div class="shell">
-    <aside class="sidebar">
-      <div class="brand">
-        <div class="brand-mark">SQ</div>
-        <div>
-          <div class="brand-name">Dump Viewbench</div>
-          <div class="brand-sub">no database required</div>
+<body data-pane="welcome">
+  <svg width="0" height="0" style="position:absolute" aria-hidden="true">
+    <defs>
+      <symbol id="i-search" viewBox="0 0 24 24"><circle cx="10.5" cy="10.5" r="6.5" /><path d="m20 20-4.8-4.8" /></symbol>
+      <symbol id="i-sidebar" viewBox="0 0 24 24"><rect x="3" y="4.5" width="18" height="15" rx="3.5" /><path d="M9.5 4.5v15M5.8 8.2h1.2M5.8 11h1.2" /></symbol>
+      <symbol id="i-back" viewBox="0 0 24 24"><path d="m14.5 5-7 7 7 7" /></symbol>
+      <symbol id="i-forward" viewBox="0 0 24 24"><path d="m9.5 5 7 7-7 7" /></symbol>
+      <symbol id="i-first" viewBox="0 0 24 24"><path d="m17.5 5-7 7 7 7M6.5 5v14" /></symbol>
+      <symbol id="i-last" viewBox="0 0 24 24"><path d="m6.5 5 7 7-7 7M17.5 5v14" /></symbol>
+      <symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14" /></symbol>
+      <symbol id="i-minus" viewBox="0 0 24 24"><path d="M5 12h14" /></symbol>
+      <symbol id="i-fit" viewBox="0 0 24 24"><path d="M4 9V6.5A2.5 2.5 0 0 1 6.5 4H9M15 4h2.5A2.5 2.5 0 0 1 20 6.5V9M20 15v2.5a2.5 2.5 0 0 1-2.5 2.5H15M9 20H6.5A2.5 2.5 0 0 1 4 17.5V15" /></symbol>
+      <symbol id="i-close" viewBox="0 0 24 24"><path d="m7 7 10 10M17 7 7 17" /></symbol>
+      <symbol id="i-doc" viewBox="0 0 24 24"><path d="M13.5 3H7.5A2.5 2.5 0 0 0 5 5.500v13A2.500 2.500 0 0 0 7.500 21h9a2.500 2.500 0 0 0 2.500-2.500V8.500zM13.500 3v3.500a2 2 0 0 0 2 2H19M8.700 13h6.600M8.700 16.500h4.400" /></symbol>
+      <symbol id="i-table" viewBox="0 0 24 24"><rect x="3.500" y="4.500" width="17" height="15" rx="3" /><path d="M3.500 9.500h17M3.500 14.500h17M9.500 9.500v10" /></symbol>
+      <symbol id="i-open" viewBox="0 0 24 24"><path d="M12 4v11M7.500 10.800 12 15.300l4.500-4.500M4.500 16v1.500A2.500 2.500 0 0 0 7 20h10a2.500 2.500 0 0 0 2.500-2.500V16" /></symbol>
+      <symbol id="i-moon" viewBox="0 0 24 24"><path d="M20.500 14.200A8.500 8.500 0 1 1 9.800 3.500a6.800 6.800 0 0 0 10.700 10.700z" /></symbol>
+      <symbol id="i-sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4" /><path d="M12 2.500v2M12 19.500v2M5.300 5.300l1.400 1.400M17.300 17.300l1.400 1.400M2.500 12h2M19.500 12h2M5.300 18.700l1.400-1.400M17.300 6.700l1.400-1.400" /></symbol>
+    </defs>
+  </svg>
+
+  <header class="topbar">
+    <div class="topbar-side">
+      <button class="icon-btn" id="side-toggle" type="button" title="Show or hide files" aria-label="Show or hide files">
+        <svg class="ico"><use href="#i-sidebar" /></svg>
+      </button>
+      <span class="wordmark">Viewbench</span>
+    </div>
+
+    <nav class="links" id="tabs" aria-label="View" hidden>
+      <span class="glide" aria-hidden="true"></span><span class="mark" aria-hidden="true"></span>
+      <button class="tab active" data-view="tables" type="button">Tables</button>
+      <button class="tab" data-view="diagram" type="button">Diagram</button>
+    </nav>
+    <nav class="links" id="table-tabs" aria-label="Table view" hidden>
+      <span class="glide" aria-hidden="true"></span><span class="mark" aria-hidden="true"></span>
+      <button class="tab active" id="btn-back-data" type="button">Rows</button>
+      <button class="tab" id="btn-structure" type="button">Structure</button>
+    </nav>
+
+    <div class="topbar-side end">
+      <div class="search" data-for="tables">
+        <svg class="ico search-ico" aria-hidden="true"><use href="#i-search" /></svg>
+        <input class="field" id="table-filter" type="search" placeholder="Filter tables" aria-label="Filter tables" autocomplete="off">
+      </div>
+      <div class="search" data-for="diagram">
+        <svg class="ico search-ico" aria-hidden="true"><use href="#i-search" /></svg>
+        <input class="field" id="erd-focus" type="search" placeholder="Find a table" aria-label="Find a table in the diagram" autocomplete="off">
+      </div>
+      <div class="search" data-for="data">
+        <svg class="ico search-ico" aria-hidden="true"><use href="#i-search" /></svg>
+        <input class="field" id="row-filter" type="search" placeholder="Search rows" aria-label="Search rows" autocomplete="off">
+      </div>
+      <button class="icon-btn" id="night-toggle" type="button">
+        <svg class="ico icon-moon" aria-hidden="true"><use href="#i-moon" /></svg>
+        <svg class="ico icon-sun" aria-hidden="true"><use href="#i-sun" /></svg>
+      </button>
+    </div>
+    <div class="bar" id="progress"></div>
+  </header>
+
+  <div class="desk">
+    <aside class="sidebar" id="sidebar" aria-label="Files">
+      <div class="side-head">
+        <h2>Files</h2>
+        <div class="search">
+          <svg class="ico search-ico" aria-hidden="true"><use href="#i-search" /></svg>
+          <input class="field" id="file-filter" type="search" placeholder="Filter" aria-label="Filter files" autocomplete="off">
         </div>
       </div>
-
-      <div class="side-section">
-        <label class="dropzone" id="dropzone">
-          <input type="file" id="file-input" accept=".sql,.txt,.dump">
-          <strong>Drop a .sql dump</strong><br>opened in place, never uploaded
-        </label>
-        <label class="upload-link">
-          <input type="file" id="upload-input" accept=".sql,.txt,.dump">
-          or upload a copy to the server
-        </label>
-      </div>
-
-      <div class="side-search">
-        <input class="field" id="file-filter" type="search" placeholder="Filter files" autocomplete="off">
-      </div>
-
-      <div class="section-label">Files</div>
       <div class="file-list" id="file-list"></div>
+      <div class="side-foot">
+        <label class="btn">
+          <input type="file" id="file-input" accept=".sql,.txt,.dump">Open File</label>
+        <label class="btn btn-quiet">
+          <input type="file" id="upload-input" accept=".sql,.txt,.dump">Upload to Server</label>
+      </div>
     </aside>
+    <div class="side-scrim" id="side-scrim"></div>
 
-    <main class="main">
-      <header class="topbar">
-        <nav class="crumbs" id="crumbs"></nav>
-        <div class="stats" id="stats"></div>
-        <div class="tabs" id="tabs" hidden>
-          <button class="tab active" data-view="tables">Tables</button>
-          <button class="tab" data-view="diagram">Diagram</button>
+    <main class="main" id="main">
+      <div class="headline" id="headline">
+        <div class="headline-text">
+          <button class="back" id="btn-back" type="button" hidden>
+            <svg class="ico" aria-hidden="true"><use href="#i-back" /></svg><span id="back-label"></span>
+          </button>
+          <h1 class="title" id="crumbs"></h1>
         </div>
-      </header>
+        <dl class="specs" id="stats"></dl>
+      </div>
 
       <div class="scan" id="scan" hidden>
-        <div class="scan-track"><div class="scan-fill" id="scan-fill"></div></div>
+        <div class="scan-track">
+          <div class="scan-fill" id="scan-fill"></div>
+        </div>
         <div class="scan-text" id="scan-text"></div>
       </div>
 
       <section class="content" id="content">
         <div class="pane active" id="pane-welcome">
           <div class="empty">
-            <div class="icon">&#128451;</div>
-            <h2>No dump selected</h2>
-            <p>Pick a file on the left, or drop a MySQL / PostgreSQL / SQLite dump to inspect its tables, rows and relationships.</p>
+            <h2>Open a SQL Dump</h2>
+            <p>Browse tables, rows and relationships without importing anything.</p>
+            <div class="empty-actions">
+              <label class="btn btn-primary" for="file-input">Choose File</label>
+              <label class="btn" for="upload-input">Upload to Server</label>
+            </div>
+            <p class="empty-note">MySQL, PostgreSQL and SQLite. Chosen files are read on this machine.</p>
+            <svg class="schematic" viewBox="0 0 900 230" aria-hidden="true">
+              <g class="lines">
+                <path pathLength="1" d="M200 78C260 78 270 50 330 50" /><path pathLength="1" d="M200 96C270 96 260 176 330 176" />
+                <path pathLength="1" d="M500 50C570 50 560 104 630 104" /><path pathLength="1" d="M500 176C570 176 560 122 630 122" />
+              </g>
+              <g><rect x="60" y="40" width="140" height="122" rx="4" /><path d="M60 68h140M76 54h52M76 88h70M76 106h48M76 124h84M76 142h58" /></g>
+              <g><rect x="330" y="10" width="170" height="92" rx="4" /><path d="M330 38h170M346 24h64M346 58h92M346 76h60" /></g>
+              <g><rect x="330" y="130" width="170" height="92" rx="4" /><path d="M330 158h170M346 144h50M346 178h76M346 196h108" /></g>
+              <g><rect x="630" y="64" width="200" height="118" rx="4" /><path d="M630 92h200M646 78h72M646 112h104M646 130h66M646 148h128M646 166h50" /></g>
+            </svg>
           </div>
         </div>
 
         <div class="pane" id="pane-tables">
-          <div class="toolbar">
-            <input class="field" id="table-filter" type="search" placeholder="Filter tables" autocomplete="off">
-            <div class="spacer"></div>
-            <span class="mono" id="table-count" style="color: var(--faint)"></span>
-          </div>
           <div class="scroll">
-            <table class="table-list">
+            <table class="table-list pick-list">
               <thead>
                 <tr>
                   <th>Table</th>
-                  <th>Keys</th>
-                  <th style="text-align:right">Columns</th>
-                  <th style="text-align:right">Rows</th>
+                  <th class="fields">Columns</th>
+                  <th>Links to</th>
+                  <th class="num">Rows</th>
+                  <th class="go"></th>
                 </tr>
               </thead>
               <tbody id="table-rows"></tbody>
             </table>
           </div>
+          <div class="statusbar"><span id="table-count"></span></div>
         </div>
 
         <div class="pane" id="pane-diagram">
-          <div class="toolbar">
-            <input class="field" id="erd-focus" type="search" placeholder="Focus a table" autocomplete="off">
-            <label style="color: var(--muted); font-size: 13px; display: flex; align-items: center; gap: 6px">
-              <input type="checkbox" id="erd-columns" checked> show columns
-            </label>
-            <label style="color: var(--muted); font-size: 13px; display: flex; align-items: center; gap: 6px">
-              <input type="checkbox" id="erd-linked"> related tables only
-            </label>
-            <div class="spacer"></div>
-            <span class="mono" id="erd-count" style="color: var(--faint)"></span>
-          </div>
-          <div class="diagram-wrap">
+          <div class="diagram-wrap" id="diagram-wrap">
             <svg id="erd"></svg>
-            <div class="erd-legend">
-              <span><i style="background: var(--pk)"></i>primary key</span>
-              <span><i style="background: var(--fk)"></i>foreign key</span>
-              <span>drag to pan &middot; scroll to zoom</span>
+            <div class="float erd-options">
+              <label class="switch"><input type="checkbox" id="erd-columns" checked><span>Columns</span></label>
+              <label class="switch"><input type="checkbox" id="erd-linked"><span>Related only</span></label>
             </div>
-            <div class="erd-controls">
-              <button class="btn btn-icon" id="erd-in" title="Zoom in">+</button>
-              <button class="btn btn-icon" id="erd-out" title="Zoom out">&minus;</button>
-              <button class="btn btn-icon" id="erd-fit" title="Fit to screen">Fit</button>
+            <div class="float erd-legend">
+              <span><i style="background: var(--pk)"></i>Primary key</span>
+              <span><i style="background: var(--fk)"></i>Foreign key</span>
+              <span class="legend-count" id="erd-count"></span>
+            </div>
+            <div class="float erd-controls">
+              <button class="icon-btn plain" id="erd-out" type="button" title="Zoom out" aria-label="Zoom out"><svg class="ico"><use href="#i-minus" /></svg></button>
+              <button class="icon-btn plain" id="erd-in" type="button" title="Zoom in" aria-label="Zoom in"><svg class="ico"><use href="#i-plus" /></svg></button>
+              <button class="icon-btn plain" id="erd-fit" type="button" title="Zoom to fit" aria-label="Zoom to fit"><svg class="ico"><use href="#i-fit" /></svg></button>
             </div>
           </div>
         </div>
 
         <div class="pane" id="pane-data">
-          <div class="toolbar">
-            <input class="field" id="row-filter" type="search" placeholder="Search rows" autocomplete="off">
-            <button class="btn" id="btn-structure">Structure</button>
-            <div class="spacer"></div>
-            <span class="mono" id="row-summary" style="color: var(--faint)"></span>
-          </div>
           <div class="grid-wrap" id="grid-wrap">
             <table class="grid">
               <thead id="grid-head"></thead>
               <tbody id="grid-body"></tbody>
             </table>
           </div>
-          <div class="pager">
-            <button class="btn" id="page-first">&laquo;</button>
-            <button class="btn" id="page-prev">Prev</button>
-            <span id="page-label"></span>
-            <button class="btn" id="page-next">Next</button>
-            <button class="btn" id="page-last">&raquo;</button>
-            <div class="spacer"></div>
-            <label>Rows
+          <div class="statusbar pager">
+            <span class="row-summary" id="row-summary"></span>
+            <div class="pager-cluster">
+              <button class="icon-btn plain" id="page-first" type="button" title="First page" aria-label="First page"><svg class="ico"><use href="#i-first" /></svg></button>
+              <button class="icon-btn plain" id="page-prev" type="button" title="Previous page" aria-label="Previous page"><svg class="ico"><use href="#i-back" /></svg></button>
+              <span id="page-label"></span>
+              <button class="icon-btn plain" id="page-next" type="button" title="Next page" aria-label="Next page"><svg class="ico"><use href="#i-forward" /></svg></button>
+              <button class="icon-btn plain" id="page-last" type="button" title="Last page" aria-label="Last page"><svg class="ico"><use href="#i-last" /></svg></button>
+            </div>
+            <label class="page-size">Rows per page
               <select id="page-size">
                 <option>25</option>
                 <option selected>50</option>
@@ -144,17 +212,36 @@
         </div>
 
         <div class="pane" id="pane-structure">
-          <div class="toolbar">
-            <button class="btn" id="btn-back-data">&larr; Back to data</button>
+          <div class="scroll">
+            <div class="struct" id="struct"></div>
           </div>
-          <div class="scroll"><div class="struct" id="struct"></div></div>
         </div>
       </section>
     </main>
   </div>
 
-  <div class="toasts" id="toasts"></div>
-  <script src="/static/sources.js"></script>
-  <script src="/static/app.js"></script>
+  <div class="veil" id="veil" aria-hidden="true">
+    <div class="veil-card">
+      <strong>Drop to Open</strong>
+      <span>The file is read on this machine</span>
+    </div>
+  </div>
+
+  <dialog class="alert" id="alert" aria-labelledby="alert-title" aria-describedby="alert-text">
+    <form method="dialog">
+      <h2 id="alert-title"></h2>
+      <p id="alert-text"></p>
+      <div class="alert-actions">
+        <button class="btn" value="cancel">Cancel</button>
+        <button class="btn btn-danger" id="alert-ok" value="ok"></button>
+      </div>
+    </form>
+  </dialog>
+
+  <div class="toasts" id="toasts" role="status" aria-live="polite"></div>
+  <script src="{{ asset('motion.js') }}"></script>
+  <script src="{{ asset('sources.js') }}"></script>
+  <script src="{{ asset('app.js') }}"></script>
 </body>
+
 </html>

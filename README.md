@@ -6,7 +6,7 @@ interactive entity-relationship diagram — parsed on the fly.
 
 ## Two ways to open a dump
 
-**Local (default).** Drop a file on the sidebar and it is opened *in place* — it
+**Local (default).** Drop a file anywhere in the window and it is opened *in place* — it
 never leaves your machine and is never uploaded. A Web Worker makes one pass to
 find where every statement lives, then reads only the bytes behind the rows on
 screen. Table names appear while that pass is still running, so you can start
@@ -60,6 +60,7 @@ services/storage.py Safe path handling and file IO
 services/cache.py   LRU of parsed dumps, keyed by path + mtime + size
 templates/          Jinja2 page rendered by FastAPI
 static/app.js       UI: table browser, data grid, structure view, ERD
+static/motion.js    Pane transitions, navigation links, sidebar, theme, alerts
 static/sources.js   One interface over the server API and the local worker
 static/worker.js    Local-file indexer: TOC pass, lazy paging, counting, search
 tests/              Fixtures plus a parser-parity harness
@@ -69,12 +70,16 @@ sql/                Server-side dump storage
 Both parsers implement the same grammar, so `tests/` keeps them honest:
 
 ```bash
+npm ci && npx playwright install chromium     # once
+uvicorn app:app --port 8811                    # in another terminal
 python tests/parity.py > py.json     # Python parser over every fixture
 node   tests/parity.js > js.json     # browser worker over the same fixtures
 python tests/parity_check.py py.json js.json
 ```
 
-The JS side needs the app running and `playwright-core` available.
+The JS side loads the worker from the running app (default
+`http://127.0.0.1:8811`; pass another base URL as the first argument). CI runs
+the same steps in `.github/workflows/ci.yml`.
 
 ## Configuration
 
