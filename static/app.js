@@ -107,10 +107,12 @@
 
   function readHash() {
     var parts = location.hash.replace(/^#\/?/, "").split("/").filter(Boolean);
-    return {
-      file: parts[0] ? decodeURIComponent(parts[0]) : null,
-      table: parts[1] ? decodeURIComponent(parts[1]) : null,
-    };
+    try {
+      parts = parts.map(decodeURIComponent);
+    } catch (error) {                             // a damaged link opens nothing
+      parts = [];
+    }
+    return { file: parts[0] || null, table: parts[1] || null };
   }
 
   // ---------------------------------------------------------------- panes
@@ -500,18 +502,25 @@
     renderCrumbs();
     writeHash();
 
+    // Replies can arrive out of order; only the latest request may draw.
+    var request = state.request = (state.request || 0) + 1;
+    function outdated() {
+      return state.request !== request || state.table !== name || state.source !== source;
+    }
+
     var data;
     progress(true);
     try {
       data = await source.rows(name, state.page, state.pageSize, state.query);
     } catch (error) {
+      if (outdated()) return;
       toast("Could not read table: " + error.message, "error");
-      if (state.table === name && !state.current) blankGrid("This table could not be read.");
+      if (!state.current) blankGrid("This table could not be read.");
       return;
     } finally {
       progress(false);
     }
-    if (state.table !== name || state.source !== source) return;   // a newer request won
+    if (outdated()) return;
     state.current = data;
     renderGrid(data);
     $("btn-structure").disabled = false;
@@ -1258,10 +1267,14 @@
       }
     });
 
-    $("row-filter").addEventListener("input", debounce(function (event) {
-      state.query = event.target.value.trim();
-      openTable(state.table, 1);
-    }, 260));
+    var search = debounce(function (table, text) {
+      if (!table || state.table !== table) return;     // left before typing settled
+      state.query = text.trim();
+      openTable(table, 1);
+    }, 260);
+    $("row-filter").addEventListener("input", function (event) {
+      search(state.table, event.target.value);
+    });
 
     $("page-first").addEventListener("click", function () { openTable(state.table, 1); });
     $("page-prev").addEventListener("click", function () { openTable(state.table, state.page - 1); });

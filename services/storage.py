@@ -9,7 +9,9 @@ from typing import Any
 
 from config import ALLOWED_SUFFIXES, SQL_DIR
 
-_SAFE_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+# Characters Windows or a path would treat specially, plus control characters.
+_UNSAFE_CHARS = re.compile(r'[<>:"/\\|?*\x00-\x1f\x7f]')
+_RESERVED_NAME = re.compile(r"^(?:CON|PRN|AUX|NUL|COM\d|LPT\d)\s*(?:\.|$)", re.IGNORECASE)
 
 
 class StorageError(Exception):
@@ -19,7 +21,13 @@ class StorageError(Exception):
 def safe_path(filename: str) -> Path:
     """Resolve a user supplied name inside SQL_DIR, refusing traversal."""
     name = Path(filename).name
-    if name != filename or not _SAFE_NAME.match(name):
+    if (
+        not name
+        or name != filename
+        or name.startswith(".")
+        or _UNSAFE_CHARS.search(name)
+        or _RESERVED_NAME.match(name)
+    ):
         raise StorageError("Invalid file name")
     if not name.lower().endswith(ALLOWED_SUFFIXES):
         raise StorageError("Unsupported file type")
@@ -38,12 +46,16 @@ def describe(path: Path) -> dict[str, Any]:
     }
 
 
+def is_servable(path: Path) -> bool:
+    """Whether a file in SQL_DIR can be opened by name, so is worth listing."""
+    try:
+        return path.is_file() and safe_path(path.name).is_file()
+    except StorageError:
+        return False
+
+
 def list_files() -> list[dict[str, Any]]:
-    files = [
-        describe(path)
-        for path in SQL_DIR.iterdir()
-        if path.is_file() and path.name.lower().endswith(ALLOWED_SUFFIXES)
-    ]
+    files = [describe(path) for path in SQL_DIR.iterdir() if is_servable(path)]
     files.sort(key=lambda f: f["name"].lower())
     return files
 

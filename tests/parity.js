@@ -2,14 +2,19 @@
  * tests/parity.py, so the two grammars can be diffed.
  *
  * Needs the app running (default http://127.0.0.1:8811) and playwright-core.
- * Usage: node tests/parity.js [baseUrl] > out.json
+ * Usage: node tests/parity.js [baseUrl] [--tiny] > out.json
+ *
+ * --tiny makes the worker read a few bytes at a time, so every token gets split
+ * across two reads somewhere. The output must not change.
  */
 "use strict";
 
 const fs = require("fs");
 const path = require("path");
 
-const BASE = process.argv[2] || "http://127.0.0.1:8811";
+const args = process.argv.slice(2);
+const TINY = args.includes("--tiny");
+const BASE = args.find(arg => !arg.startsWith("--")) || "http://127.0.0.1:8811";
 const PLAYWRIGHT = process.env.PLAYWRIGHT_PATH || "playwright";
 const FIXTURES = path.join(__dirname, "fixtures");
 const PAGE = 100;
@@ -18,9 +23,15 @@ const PAGE = 100;
 const HARNESS = `<!DOCTYPE html><html><head><meta charset="utf-8"></head><body>
 <input type="file" id="f" multiple>
 <script>
-window.run = function (pageSize) {
+window.run = async function (pageSize, tiny) {
   const files = Array.from(document.getElementById('f').files);
-  const worker = new Worker('/static/worker.js');
+  let source = await (await fetch('/static/worker.js')).text();
+  if (tiny) {
+    source = source.replace(/var CHUNK = [^;]+;/, 'var CHUNK = 7;')
+      .replace(/var ROW_WINDOW = [^;]+;/, 'var ROW_WINDOW = 5;');
+    if (!/CHUNK = 7;[^]*ROW_WINDOW = 5;/.test(source)) throw new Error('--tiny had no effect');
+  }
+  const worker = new Worker(URL.createObjectURL(new Blob([source])));
   let seq = 0;
   const waiting = new Map();
   worker.onmessage = e => {
@@ -74,7 +85,7 @@ window.run = function (pageSize) {
     .map(f => path.join(FIXTURES, f));
   await page.setInputFiles("#f", files);
 
-  const result = await page.evaluate(size => window.run(size), PAGE);
+  const result = await page.evaluate(([size, tiny]) => window.run(size, tiny), [PAGE, TINY]);
   await browser.close();
 
   if (errors.length) {
