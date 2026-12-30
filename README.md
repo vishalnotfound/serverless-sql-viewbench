@@ -4,6 +4,12 @@ Browse and visualise SQL dump files without importing them into a database.
 Drop in a `.sql` dump and get the table list, the actual rows, and an
 interactive entity-relationship diagram — parsed on the fly.
 
+![Dropping sample.sql into Viewbench, then browsing its tables, rows and diagram](docs/open-file.gif)
+
+Light mode, showing the relationship diagram for the included `sql/sample.sql`:
+
+![Viewbench in light mode with the diagram of sample.sql](docs/light-mode.png)
+
 ## Two ways to open a dump
 
 **Local (default).** Drop a file anywhere in the window and it is opened *in place* — it
