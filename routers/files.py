@@ -2,6 +2,10 @@
 
 from __future__ import annotations
 
+import os
+import tempfile
+from pathlib import Path
+
 from fastapi import APIRouter, File, HTTPException, UploadFile
 
 from config import MAX_UPLOAD_BYTES
@@ -24,21 +28,25 @@ async def upload_file(file: UploadFile = File(...)):
     except storage.StorageError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
+    # Write beside the target and swap it in only once complete, so a failed
+    # upload never damages a stored file of the same name.
     written = 0
+    partial: Path | None = None
     try:
-        with open(path, "wb") as handle:
+        descriptor, partial_name = tempfile.mkstemp(suffix=".part", dir=path.parent)
+        partial = Path(partial_name)
+        with open(descriptor, "wb") as handle:
             while chunk := await file.read(_CHUNK):
                 written += len(chunk)
                 if written > MAX_UPLOAD_BYTES:
                     raise HTTPException(status_code=413, detail="File too large")
                 handle.write(chunk)
-    except HTTPException:
-        path.unlink(missing_ok=True)
-        raise
+        os.replace(partial, path)
     except OSError as exc:
-        path.unlink(missing_ok=True)
         raise HTTPException(status_code=500, detail="Could not store file") from exc
     finally:
+        if partial is not None:
+            partial.unlink(missing_ok=True)
         cache.invalidate(path)
 
     return storage.describe(path)

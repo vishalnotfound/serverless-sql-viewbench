@@ -3,14 +3,16 @@
 Parsing is split in two phases so that large dumps stay fast:
 
 1. ``parse`` walks the file once, collecting table definitions and recording the
-   *character spans* of every row tuple found in ``INSERT`` statements. Row values
-   are never materialised here, so a large dump costs one scan plus a list of int
-   pairs.
+   *character spans* of every row found in ``INSERT`` statements and ``COPY``
+   blocks. Row values are never materialised here, so a large dump costs one scan
+   plus a list of int pairs.
 2. ``read_rows`` slices and decodes only the tuples belonging to the requested
    page.
 
 The scanners jump between interesting characters with compiled regexes rather
 than looping character by character in Python, which keeps the single pass fast.
+Strings and comments are always matched whole, so nothing inside them is ever
+mistaken for SQL. ``static/worker.js`` implements the same grammar.
 """
 
 from __future__ import annotations
@@ -24,21 +26,18 @@ from typing import Any
 _IDENT = r"(?:`[^`]+`|\"[^\"]+\"|\[[^\]]+\]|[\w$]+)"
 _QUALIFIED = _IDENT + r"(?:\s*\.\s*" + _IDENT + r")*"
 
-_CREATE_RE = re.compile(
-    r"\bCREATE\s+(?:TEMPORARY\s+|UNLOGGED\s+)?TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?("
-    + _QUALIFIED
-    + r")\s*\(",
-    re.IGNORECASE,
+_CREATE_HEAD = (
+    r"\bCREATE\s+(?:TEMPORARY\s+|UNLOGGED\s+)?TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?"
+    r"(?P<create>" + _QUALIFIED + r")\s*\("
 )
-_INSERT_RE = re.compile(
-    r"\bINSERT\s+(?:LOW_PRIORITY\s+|DELAYED\s+|HIGH_PRIORITY\s+|IGNORE\s+)*INTO\s+("
-    + _QUALIFIED
-    + r")\s*(\([^()]*\))?\s*VALUES\s*",
-    re.IGNORECASE,
+_INSERT_HEAD = (
+    r"\bINSERT\s+(?:LOW_PRIORITY\s+|DELAYED\s+|HIGH_PRIORITY\s+|IGNORE\s+)*INTO\s+"
+    r"(?P<insert>" + _QUALIFIED + r")\s*(?P<insert_columns>\([^()]*\))?\s*VALUES\s*"
 )
-_ALTER_RE = re.compile(
-    r"\bALTER\s+TABLE\s+(?:ONLY\s+)?(" + _QUALIFIED + r")\s+(.*?);",
-    re.IGNORECASE | re.DOTALL,
+_ALTER_HEAD = r"\bALTER\s+TABLE\s+(?:ONLY\s+)?(?P<alter>" + _QUALIFIED + r")\s+"
+_COPY_HEAD = (
+    r"\bCOPY\s+(?P<copy>" + _QUALIFIED + r")\s*(?P<copy_columns>\([^()]*\))?\s*"
+    r"FROM\s+STDIN\b(?P<copy_options>[^;]*);"
 )
 
 # --- fragment level patterns --------------------------------------------------
@@ -52,35 +51,112 @@ _INLINE_REF_RE = re.compile(
 )
 _PK_RE = re.compile(r"PRIMARY\s+KEY\s*\(([^)]*)\)", re.IGNORECASE)
 _UNIQUE_RE = re.compile(r"UNIQUE\s+(?:KEY|INDEX)?\s*\w*\s*\(([^)]*)\)", re.IGNORECASE)
+_QUALIFIED_RE = re.compile(_QUALIFIED)
+_IDENT_RE = re.compile(_IDENT)
 _CONSTRAINT_RE = re.compile(r"^CONSTRAINT\s+" + _IDENT + r"\s+", re.IGNORECASE)
 _NAME_RE = re.compile(r"(" + _IDENT + r")\s*(.*)$", re.DOTALL)
 _TYPE_RE = re.compile(r"^([A-Za-z][\w ]*?)\s*(\([^)]*\))?(?:\s|$)")
 _DEFAULT_RE = re.compile(r"\bDEFAULT\s+('(?:[^']|'')*'|[^\s,]+)", re.IGNORECASE)
 _ADD_PK_RE = re.compile(r"ADD\s+(?:CONSTRAINT\s+\S+\s+)?PRIMARY\s+KEY", re.IGNORECASE)
 
-# Keywords that start a table-level constraint rather than a column definition.
-_CONSTRAINT_START = frozenset(
-    [
-        "primary",
-        "unique",
-        "key",
-        "index",
-        "foreign",
-        "constraint",
-        "check",
-        "fulltext",
-        "spatial",
-        "exclude",
-        "period",
-    ]
+# What starts a table-level constraint rather than a column. KEY, INDEX and the
+# like are also legal column names, so `KEY name (column)` has to be told apart
+# from a column such as `key varchar(255)`. Quoted names never match.
+_CONSTRAINT_START_RE = re.compile(
+    r"(?:PRIMARY\s+KEY|FOREIGN\s+KEY|UNIQUE|CONSTRAINT|PERIOD\s+FOR"
+    r"|(?:FULLTEXT|SPATIAL)\s+(?:KEY|INDEX))\b"
+    r"|CHECK\s*\(|EXCLUDE\s*(?:USING\b|\()"
+    r"|(?:KEY|INDEX|FULLTEXT|SPATIAL)\b\s*(?:" + _IDENT + r")?\s*(?:USING\s+\w+\s*)?"
+    r"\((?!\s*(?:\d+\s*[,)]|MAX\s*\)|'))",
+    re.IGNORECASE,
 )
 
-_TUPLE_TOKEN = re.compile(r"[()'\";]")
-_COMMA_TOKEN = re.compile(r"[,()'\"]")
 _NUMBER_RE = re.compile(r"^[-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?$")
 _INDEX_SIZE_RE = re.compile(r"\s*\(\s*\d+\s*\)\s*$")
 _SORT_ORDER_RE = re.compile(r"\s+(ASC|DESC)$", re.IGNORECASE)
-_QUALIFIER_SPLIT_RE = re.compile(r"\.(?![^`\"\[]*[`\"\]])")
+# Largest integer a browser can hold exactly; anything beyond is sent as text.
+_MAX_SAFE_INTEGER = 2**53
+
+_COPY_LINE_RE = re.compile(r"[^\n]*\n|[^\n]+$")
+_COPY_END_RE = re.compile(r"^\\\.\r?$", re.MULTILINE)
+_COPY_OTHER_FORMAT_RE = re.compile(r"\b(?:CSV|BINARY|DELIMITER|NULL)\b", re.IGNORECASE)
+
+
+# --- dialects -----------------------------------------------------------------
+
+
+class Dialect:
+    """Token patterns for one flavour of SQL.
+
+    MySQL treats a backslash inside a string as an escape. Standard SQL, which
+    PostgreSQL and SQLite follow, treats it as a plain character except in
+    ``E'...'`` strings, so ``'C:\\'`` is complete in one and unfinished in the other.
+    Every alternative starts with a literal, which lets ``re`` skip ahead quickly.
+    """
+
+    def __init__(self, backslash_escapes: bool) -> None:
+        self.backslash_escapes = backslash_escapes
+        escaped = r"'[^'\\]*(?:(?:\\.|'')[^'\\]*)*'"
+        if backslash_escapes:
+            strings = escaped + r'|"[^"\\]*(?:(?:\\.|"")[^"\\]*)*"'
+            comments = r"--[^\n]*|/\*.*?(?:\*/|\Z)|\#[^\n]*"
+        else:
+            strings = (
+                r"'[^']*(?:''[^']*)*'"
+                r'|"[^"]*(?:""[^"]*)*"'
+                r"|E(?<![\w$]E)" + escaped + r"|e(?<![\w$]e)" + escaped
+            )
+            comments = r"--[^\n]*|/\*.*?(?:\*/|\Z)"
+
+        names = r"`[^`]*`"
+        self.rows = re.compile(
+            strings + "|" + comments + r"""|\(|\)|;|'|\"""", re.DOTALL
+        )
+        self.values = re.compile(strings + "|" + comments + r"|\(|\)|,", re.DOTALL)
+        self.ddl = re.compile(
+            strings + "|" + names + "|" + comments + r"|\(|\)|,|;", re.DOTALL
+        )
+        self.opaque = re.compile(strings + "|" + names + "|" + comments, re.DOTALL)
+        self.statement = re.compile(
+            "|".join(
+                [strings, names, comments, _CREATE_HEAD, _INSERT_HEAD, _ALTER_HEAD, _COPY_HEAD]
+            ),
+            re.DOTALL | re.IGNORECASE,
+        )
+
+    def strip_comments(self, text: str) -> str:
+        return self.opaque.sub(lambda m: " " if m.group()[0] in "-/#" else m.group(), text)
+
+
+_BACKSLASH = Dialect(True)
+_STANDARD = Dialect(False)
+
+_DETECT_LIMIT = 64 * 1024
+_STANDARD_HEADER_RE = re.compile(
+    r"PostgreSQL database dump|standard_conforming_strings\s*=\s*on|PRAGMA\s+foreign_keys"
+    r"|\bCOPY\s[^;]*\bFROM\s+STDIN\b",
+    re.IGNORECASE,
+)
+_MYSQL_HINT_RE = re.compile(
+    r"`|\bENGINE\s*=|\bAUTO_INCREMENT\b|MySQL|MariaDB|/\*!\d|\\'\w", re.IGNORECASE
+)
+_STANDARD_HINT_RE = re.compile(
+    r"\bCREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?(?:public\.|[\"\[])"
+    r"|pg_catalog|\bnextval\("
+    # a string closing right after a lone backslash at the end of a statement
+    r"|(?<!\\)(?:\\\\)*\\'\s*\)\s*;\s*(?:\n|$)",
+    re.IGNORECASE,
+)
+
+
+def detect_dialect(content: str) -> Dialect:
+    """Choose the string rules from the start of the dump; MySQL when unclear."""
+    head = content[:_DETECT_LIMIT]
+    if _STANDARD_HEADER_RE.search(head):
+        return _STANDARD
+    if _MYSQL_HINT_RE.search(head):
+        return _BACKSLASH
+    return _STANDARD if _STANDARD_HINT_RE.search(head) else _BACKSLASH
 
 
 # --- data model ---------------------------------------------------------------
@@ -123,16 +199,22 @@ class ForeignKey:
 
 
 @dataclass
+class Segment:
+    """The rows of one INSERT statement or COPY block."""
+
+    columns: list[str] | None  # column order, when the statement names one
+    spans: list[tuple[int, int]]
+    copy: bool = False
+
+
+@dataclass
 class Table:
     name: str
     columns: list[Column] = field(default_factory=list)
     primary_key: list[str] = field(default_factory=list)
     foreign_keys: list[ForeignKey] = field(default_factory=list)
     row_count: int = 0
-    # One entry per INSERT statement: (column order or None, [(start, end), ...])
-    segments: list[tuple[list[str] | None, list[tuple[int, int]]]] = field(
-        default_factory=list, repr=False
-    )
+    segments: list[Segment] = field(default_factory=list, repr=False)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -149,6 +231,7 @@ class Table:
 class Dump:
     tables: list[Table]
     content: str = field(repr=False, default="")
+    dialect: Dialect = field(repr=False, default=_BACKSLASH)
 
     def table(self, name: str) -> Table | None:
         lowered = name.lower()
@@ -171,8 +254,8 @@ class Dump:
 def _unquote(name: str) -> str:
     """Strip backtick/quote/bracket delimiters and any schema qualifier."""
     name = name.strip()
-    if "." in name:
-        name = _QUALIFIER_SPLIT_RE.split(name)[-1].strip()
+    if "." in name and _QUALIFIED_RE.fullmatch(name):
+        name = _IDENT_RE.findall(name)[-1]
     if len(name) >= 2 and name[0] in "`\"[":
         name = name[1:-1]
     return name.strip()
@@ -190,75 +273,34 @@ def _split_identifiers(text: str) -> list[str]:
     return names
 
 
-_STRING_TOKEN = {
-    "'": re.compile(r"['\\]"),
-    '"': re.compile(r"[\"\\]"),
-}
-
-
-def _skip_string(s: str, i: int, quote: str, end: int) -> int:
-    """Return the index just past the closing quote of a string starting at ``i``.
-
-    Jumps quote to quote with a regex instead of walking every character, which
-    matters because dump files are mostly string payload.
-    """
-    token = _STRING_TOKEN[quote]
-    while i < end:
-        match = token.search(s, i, end)
-        if not match:
-            return end
-        i = match.end()
-        if match.group() == "\\":  # backslash escape (MySQL style)
-            i += 1
-        elif i < end and s[i] == quote:  # escaped by doubling
-            i += 1
-        else:
-            return i
-    return end
-
-
-def _match_paren(s: str, i: int, end: int) -> int:
+def _match_paren(s: str, i: int, dialect: Dialect) -> int:
     """Given ``i`` just past an opening paren, return the index of its closer."""
     depth = 1
-    while i < end:
-        match = _TUPLE_TOKEN.search(s, i, end)
-        if not match:
-            return end
-        ch = match.group()
-        i = match.end()
-        if ch in "'\"":
-            i = _skip_string(s, i, ch, end)
-        elif ch == "(":
+    for match in dialect.ddl.finditer(s, i):
+        ch = s[match.start()]
+        if ch == "(":
             depth += 1
         elif ch == ")":
             depth -= 1
             if depth == 0:
-                return i - 1
-    return end
+                return match.start()
+    return len(s)
 
 
-def _split_top_level(body: str) -> list[str]:
+def _split_top_level(body: str, dialect: Dialect) -> list[str]:
     """Split a CREATE TABLE body on commas that are neither nested nor quoted."""
     items: list[str] = []
     start = 0
-    i = 0
     depth = 0
-    n = len(body)
-    while i < n:
-        match = _COMMA_TOKEN.search(body, i)
-        if not match:
-            break
-        ch = match.group()
-        i = match.end()
-        if ch in "'\"":
-            i = _skip_string(body, i, ch, n)
-        elif ch == "(":
+    for match in dialect.ddl.finditer(body):
+        ch = body[match.start()]
+        if ch == "(":
             depth += 1
         elif ch == ")":
             depth -= 1
-        elif depth == 0:
-            items.append(body[start : i - 1])
-            start = i
+        elif ch == "," and depth == 0:
+            items.append(body[start : match.start()])
+            start = match.end()
     items.append(body[start:])
     return [item.strip() for item in items if item.strip()]
 
@@ -266,7 +308,7 @@ def _split_top_level(body: str) -> list[str]:
 # --- CREATE TABLE -------------------------------------------------------------
 
 
-def _parse_column(item: str, table: Table) -> None:
+def _parse_column(item: str, table: Table, dialect: Dialect) -> None:
     name_match = _NAME_RE.match(item)
     if not name_match:
         return
@@ -281,7 +323,9 @@ def _parse_column(item: str, table: Table) -> None:
     else:
         col_type = rest.split()[0] if rest else ""
 
-    upper = rest.upper()
+    # Words inside a COMMENT or DEFAULT string say nothing about the column.
+    bare = dialect.opaque.sub(lambda m: "''" if m.group()[-1] == "'" else m.group(), rest)
+    upper = bare.upper()
     column = Column(
         name=name,
         type=col_type.upper() or "?",
@@ -298,7 +342,7 @@ def _parse_column(item: str, table: Table) -> None:
     if column.is_pk and name not in table.primary_key:
         table.primary_key.append(name)
 
-    ref = _INLINE_REF_RE.search(rest)
+    ref = _INLINE_REF_RE.search(bare)
     if ref:
         table.foreign_keys.append(
             ForeignKey(
@@ -343,14 +387,13 @@ def _parse_constraint(item: str, table: Table) -> None:
                     column.is_unique = True
 
 
-def _parse_create(body: str, name: str) -> Table:
+def _parse_create(body: str, name: str, dialect: Dialect) -> Table:
     table = Table(name=name)
-    for item in _split_top_level(body):
-        head = item.split(None, 1)[0]
-        if head.strip("`\"[]").lower() in _CONSTRAINT_START:
+    for item in _split_top_level(dialect.strip_comments(body), dialect):
+        if _CONSTRAINT_START_RE.match(item):
             _parse_constraint(item, table)
         else:
-            _parse_column(item, table)
+            _parse_column(item, table, dialect)
 
     primary = set(table.primary_key)
     for column in table.columns:
@@ -359,32 +402,50 @@ def _parse_create(body: str, name: str) -> Table:
     return table
 
 
-# --- INSERT -------------------------------------------------------------------
+# --- INSERT and COPY ----------------------------------------------------------
 
 
-def _scan_row_spans(s: str, pos: int, end: int) -> tuple[list[tuple[int, int]], int]:
+def _scan_row_spans(s: str, pos: int, dialect: Dialect) -> tuple[list[tuple[int, int]], int]:
     """Collect the span of every top-level tuple until the statement terminator.
 
     Returns the spans (excluding the surrounding parentheses) and the index just
     past the closing semicolon, so the caller can resume scanning from there.
     """
     spans: list[tuple[int, int]] = []
-    i = pos
-    while i < end:
-        match = _TUPLE_TOKEN.search(s, i, end)
-        if not match:
-            return spans, end
-        ch = match.group()
-        i = match.end()
-        if ch == ";":
-            return spans, i
-        if ch in "'\"":
-            i = _skip_string(s, i, ch, end)
-        elif ch == "(":
-            close = _match_paren(s, i, end)
-            spans.append((i, close))
-            i = close + 1
-    return spans, end
+    depth = 0
+    start = pos
+    for match in dialect.rows.finditer(s, pos):
+        at = match.start()
+        ch = s[at]
+        if ch == "(":
+            depth += 1
+            if depth == 1:
+                start = at + 1
+        elif ch == ")":
+            if depth == 1:
+                spans.append((start, at))
+            if depth:
+                depth -= 1
+        elif ch == ";":
+            if depth == 0:
+                return spans, at + 1
+        elif match.end() == at + 1:  # a quote that never closes
+            break
+    return spans, len(s)
+
+
+def _scan_copy_spans(s: str, pos: int) -> tuple[list[tuple[int, int]], int]:
+    """Collect the span of every line of a COPY block, up to its ``\\.`` marker."""
+    start = s.find("\n", pos) + 1
+    if not start:
+        return [], len(s)
+    marker = _COPY_END_RE.search(s, start)
+    end = marker.start() if marker else len(s)
+    spans = [
+        (m.start(), m.end() - 1 if s[m.end() - 1] == "\n" else m.end())
+        for m in _COPY_LINE_RE.finditer(s, start, end)
+    ]
+    return spans, marker.end() if marker else end
 
 
 _ESCAPES = {
@@ -398,14 +459,27 @@ _ESCAPES = {
     "\\Z": "\x1a",
     "\\b": "\b",
 }
-_ESCAPE_RE = re.compile(r"\\.")
+_ESCAPE_RE = re.compile(r"\\.|''", re.DOTALL)
+
+_COPY_ESCAPES = {"b": "\b", "f": "\f", "n": "\n", "r": "\r", "t": "\t", "v": "\v"}
+_COPY_ESCAPE_RE = re.compile(r"\\(.)", re.DOTALL)
 
 
 def _unescape(match: re.Match[str]) -> str:
     return _ESCAPES.get(match.group(), match.group()[1])
 
 
-def _coerce(raw: str) -> Any:
+def _parse_copy_line(line: str) -> list[Any]:
+    """Decode one line of COPY text format: tab separated, ``\\N`` for NULL."""
+    return [
+        None
+        if value == "\\N"
+        else _COPY_ESCAPE_RE.sub(lambda m: _COPY_ESCAPES.get(m.group(1), m.group(1)), value)
+        for value in line.removesuffix("\r").split("\t")
+    ]
+
+
+def _coerce(raw: str, dialect: Dialect) -> Any:
     token = raw.strip()
     if not token:
         return None
@@ -414,60 +488,68 @@ def _coerce(raw: str) -> Any:
         return None
     if upper in ("TRUE", "FALSE"):
         return upper == "TRUE"
+    escapes = dialect.backslash_escapes
+    if not escapes and token[:2] in ("E'", "e'"):
+        escapes = True
+        token = token[1:]
     if len(token) >= 2 and token[0] == "'" and token[-1] == "'":
-        inner = token[1:-1].replace("''", "'")
-        if "\\" in inner:
-            inner = _ESCAPE_RE.sub(_unescape, inner)
-        return inner
+        inner = token[1:-1]
+        if escapes and "\\" in inner:
+            return _ESCAPE_RE.sub(_unescape, inner)
+        return inner.replace("''", "'")
     if len(token) >= 2 and token[0] == '"' and token[-1] == '"':
         return token[1:-1].replace('""', '"')
     if _NUMBER_RE.match(token):
+        # Keep the dump's own text when a number would not round-trip, so a
+        # DECIMAL(10,2) of 49.00 is not displayed as 49, and an id too large for
+        # a browser's numbers keeps its last digits.
         try:
-            return int(token)
+            whole = int(token)
         except ValueError:
-            pass
-        value = float(token)
-        # Keep the dump's own text when float() would not round-trip it, so a
-        # DECIMAL(10,2) of 49.00 is not displayed as 49.
-        return value if repr(value) == token else token
+            value = float(token)
+            return value if repr(value) == token else token
+        return whole if str(whole) == token and abs(whole) <= _MAX_SAFE_INTEGER else token
     return token
 
 
-def _parse_tuple(s: str) -> list[Any]:
+def _parse_tuple(s: str, dialect: Dialect) -> list[Any]:
     """Decode a single ``(...)`` payload into Python values."""
+    if "--" in s or "/*" in s or "#" in s:
+        s = dialect.strip_comments(s)
     values: list[Any] = []
-    i = 0
-    n = len(s)
     start = 0
     depth = 0
-    while i < n:
-        match = _COMMA_TOKEN.search(s, i)
-        if not match:
-            break
-        ch = match.group()
-        i = match.end()
-        if ch in "'\"":
-            i = _skip_string(s, i, ch, n)
-        elif ch == "(":
+    for match in dialect.values.finditer(s):
+        ch = s[match.start()]
+        if ch == "(":
             depth += 1
         elif ch == ")":
             depth -= 1
-        elif depth == 0:
-            values.append(_coerce(s[start : i - 1]))
-            start = i
-    values.append(_coerce(s[start:]))
+        elif ch == "," and depth == 0:
+            values.append(_coerce(s[start : match.start()], dialect))
+            start = match.end()
+    values.append(_coerce(s[start:], dialect))
     return values
 
 
 # --- ALTER TABLE (constraints added after the CREATE, as pg_dump does) ---------
 
 
-def _apply_alters(content: str, by_name: dict[str, Table]) -> None:
-    for match in _ALTER_RE.finditer(content):
-        table = by_name.get(_unquote(match.group(1)).lower())
+def _alter_body(content: str, pos: int, dialect: Dialect) -> str:
+    """The rest of an ALTER statement, without its comments."""
+    end = len(content)
+    for match in dialect.ddl.finditer(content, pos):
+        if content[match.start()] == ";":
+            end = match.start()
+            break
+    return dialect.strip_comments(content[pos:end])
+
+
+def _apply_alters(alters: list[tuple[str, str]], by_name: dict[str, Table]) -> None:
+    for name, body in alters:
+        table = by_name.get(name.lower())
         if table is None:
             continue
-        body = match.group(2)
         for foreign_key in _FK_RE.finditer(body):
             table.foreign_keys.append(
                 ForeignKey(
@@ -493,42 +575,53 @@ def _apply_alters(content: str, by_name: dict[str, Table]) -> None:
 
 def parse(content: str) -> Dump:
     """Parse a dump into tables plus row-span indexes (one pass over the text)."""
+    dialect = detect_dialect(content)
     tables: list[Table] = []
     by_name: dict[str, Table] = {}
-    end = len(content)
+    alters: list[tuple[str, str]] = []
 
-    for match in _CREATE_RE.finditer(content):
-        name = _unquote(match.group(1))
-        close = _match_paren(content, match.end(), end)
-        table = _parse_create(content[match.end() : close], name)
-        key = name.lower()
-        if key in by_name:  # a redefinition wins, matching replay semantics
-            tables[tables.index(by_name[key])] = table
-        else:
-            tables.append(table)
-        by_name[key] = table
-
-    pos = 0
-    while True:
-        match = _INSERT_RE.search(content, pos)
-        if not match:
-            break
-        spans, pos = _scan_row_spans(content, match.end(), end)
-        name = _unquote(match.group(1))
+    def add_rows(name: str, column_list: str | None, spans, copy: bool) -> None:
         table = by_name.get(name.lower())
         if table is None:
             # Data without a CREATE TABLE: synthesise a table so it stays visible.
             table = Table(name=name)
             tables.append(table)
             by_name[name.lower()] = table
-        columns = _split_identifiers(match.group(2)[1:-1]) if match.group(2) else None
+        columns = _split_identifiers(column_list[1:-1]) if column_list else None
         if columns and not table.columns:
             table.columns = [Column(name=c, type="?") for c in columns]
-        table.segments.append((columns, spans))
+        table.segments.append(Segment(columns, spans, copy))
         table.row_count += len(spans)
 
-    _apply_alters(content, by_name)
-    return Dump(tables=tables, content=content)
+    pos = 0
+    while match := dialect.statement.search(content, pos):
+        pos = match.end()
+        if match["insert"]:
+            spans, pos = _scan_row_spans(content, pos, dialect)
+            add_rows(_unquote(match["insert"]), match["insert_columns"], spans, copy=False)
+        elif match["copy"]:
+            spans, pos = _scan_copy_spans(content, pos)
+            if _COPY_OTHER_FORMAT_RE.search(match["copy_options"]):
+                spans = []  # not the text format pg_dump writes
+            add_rows(_unquote(match["copy"]), match["copy_columns"], spans, copy=True)
+        elif match["create"]:
+            close = _match_paren(content, pos, dialect)
+            table = _parse_create(content[pos:close], _unquote(match["create"]), dialect)
+            pos = close
+            key = table.name.lower()
+            existing = by_name.get(key)
+            if existing is not None:  # a redefinition wins, but keeps the data
+                table.segments = existing.segments
+                table.row_count = existing.row_count
+                tables[next(i for i, t in enumerate(tables) if t is existing)] = table
+            else:
+                tables.append(table)
+            by_name[key] = table
+        elif match["alter"]:
+            alters.append((_unquote(match["alter"]), _alter_body(content, pos, dialect)))
+
+    _apply_alters(alters, by_name)
+    return Dump(tables=tables, content=content, dialect=dialect)
 
 
 def read_rows(
@@ -545,9 +638,9 @@ def read_rows(
 
     if needle:
         selected = [
-            (segment_columns, span)
-            for segment_columns, spans in table.segments
-            for span in spans
+            (segment, span)
+            for segment in table.segments
+            for span in segment.spans
             if needle in content[span[0] : span[1]].lower()
         ]
         total = len(selected)
@@ -559,20 +652,25 @@ def read_rows(
         window = []
         skip = offset
         remaining = limit
-        for segment_columns, spans in table.segments:
+        for segment in table.segments:
+            spans = segment.spans
             if remaining <= 0:
                 break
             if skip >= len(spans):
                 skip -= len(spans)
                 continue
             chunk = spans[skip : skip + remaining]
-            window.extend((segment_columns, span) for span in chunk)
+            window.extend((segment, span) for span in chunk)
             remaining -= len(chunk)
             skip = 0
 
     rows: list[list[Any]] = []
-    for segment_columns, (start, end) in window:
-        values = _parse_tuple(content[start:end])
+    for segment, (start, end) in window:
+        segment_columns = segment.columns
+        if segment.copy:
+            values = _parse_copy_line(content[start:end])
+        else:
+            values = _parse_tuple(content[start:end], dump.dialect)
         if segment_columns and columns and segment_columns != columns:
             lookup = dict(zip(segment_columns, values))
             values = [lookup.get(name) for name in columns]

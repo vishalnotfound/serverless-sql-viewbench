@@ -7,13 +7,19 @@
  * The scanner works on raw bytes. ASCII delimiters can never appear inside a
  * UTF-8 multi-byte sequence (continuation bytes are all >= 0x80), so this is
  * safe without decoding; only rows that get displayed are decoded.
+ *
+ * services/parser.py implements the same grammar; tests/ compares the two.
  */
 "use strict";
 
 var QUOTE = 39, DQUOTE = 34, BTICK = 96, BSLASH = 92, SEMI = 59;
 var DASH = 45, HASH = 35, SLASH = 47, STAR = 42, NL = 10, OPEN = 40, CLOSE = 41;
+var CR = 13, DOT = 46;
 
-var M_CODE = 0, M_STRING = 1, M_LINE = 2, M_BLOCK = 3;
+var M_CODE = 0, M_STRING = 1, M_LINE = 2, M_BLOCK = 3, M_COPY = 4;
+
+// Progress through the "\\." line that ends a COPY block.
+var C_INSIDE = 0, C_LINE_START = 1, C_SLASH = 2, C_DOT = 3, C_HEADER = 4;
 
 var CHUNK = 8 * 1024 * 1024;    // 8MB x4 concurrent measured fastest
 var READ_AHEAD = 4;
@@ -21,6 +27,7 @@ var HEAD_LIMIT = 64 * 1024;     // bytes kept to identify a statement
 var DDL_LIMIT = 1024 * 1024;    // bytes kept for CREATE / ALTER bodies
 var ROW_WINDOW = 256 * 1024;    // first read when fetching a page
 var MAX_WINDOW = 64 * 1024 * 1024;
+var DETECT_LIMIT = 64 * 1024;   // bytes read to recognise the SQL dialect
 var CHECKPOINT_CAP = 200000;    // per table; stride grows to stay under this
 var SEARCH_CAP = 20000;         // matches collected before a search stops
 
@@ -31,6 +38,11 @@ var cursors = Object.create(null);   // table -> Map(page -> position)
 var searches = Object.create(null);  // table + query -> matching row spans
 var cancelled = Object.create(null);
 
+/* MySQL treats a backslash inside a string as an escape. Standard SQL, which
+ * PostgreSQL and SQLite follow, treats it as a plain character except in
+ * E'...' strings, so 'C:\\' is complete in one and unfinished in the other. */
+var backslashEscapes = true;
+
 var decoder = new TextDecoder("utf-8");
 var encoder = new TextEncoder();
 
@@ -40,9 +52,9 @@ function lower(value) { return String(value).toLowerCase(); }
 
 function unquote(name) {
   name = String(name).trim();
-  if (name.indexOf(".") !== -1 && !/^[`"[]/.test(name)) {
-    var parts = name.split(".");
-    name = parts[parts.length - 1].trim();
+  if (name.indexOf(".") !== -1 && QUALIFIED_ONLY.test(name)) {
+    var parts = name.match(new RegExp(IDENT, "g"));
+    name = parts[parts.length - 1];
   }
   if (name.length >= 2 && (name[0] === "`" || name[0] === '"' || name[0] === "[")) {
     name = name.slice(1, -1);
@@ -90,6 +102,20 @@ function chunkReader(start, end) {
   };
 }
 
+// ---------------------------------------------------------------- dialect
+
+var STANDARD_HEADER = /PostgreSQL database dump|standard_conforming_strings\s*=\s*on|PRAGMA\s+foreign_keys|\bCOPY\s[^;]*\bFROM\s+STDIN\b/i;
+var MYSQL_HINT = /`|\bENGINE\s*=|\bAUTO_INCREMENT\b|MySQL|MariaDB|\/\*!\d|\\'\w/i;
+// The last case is a string closing right after a lone backslash at the end of
+// a statement.
+var STANDARD_HINT = /\bCREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?(?:public\.|["[])|pg_catalog|\bnextval\(|(?<!\\)(?:\\\\)*\\'\s*\)\s*;\s*(?:\n|$)/i;
+
+// Choose the string rules from the start of the dump; MySQL when unclear.
+function detectBackslashEscapes(head) {
+  if (STANDARD_HEADER.test(head)) return false;
+  return MYSQL_HINT.test(head) || !STANDARD_HINT.test(head);
+}
+
 // ---------------------------------------------------------------- TOC scanner
 
 function newScanState() {
@@ -99,6 +125,13 @@ function newScanState() {
     carryBackslashes: 0,
     pendingQuote: false,   // chunk ended on a possible closing quote
     pendingByte: 0,        // chunk ended on the '-' or '/' of a comment marker
+    pendingStar: false,    // chunk ended on the '*' of a closing comment marker
+    escaping: true,        // whether backslashes escape in the current string
+    last: 0,               // the final two bytes of the previous chunk
+    beforeLast: 0,
+    copy: null,            // the COPY block being read
+    copyStage: C_HEADER,
+    lineStart: 0,
     stmtStart: -1,
     pieces: null,
     captured: 0,
@@ -161,7 +194,11 @@ function scanChunk(bytes, base, state, onStatement) {
     if (previous === DASH && bytes[0] === DASH) { state.mode = M_LINE; i = 1; }
     else if (previous === SLASH && bytes[0] === STAR) { state.mode = M_BLOCK; i = 1; }
   }
-  state.from = i;
+  if (state.pendingStar) {                     // resolve a split comment end
+    state.pendingStar = false;
+    if (bytes[0] === SLASH) { state.mode = M_CODE; i = 1; }
+  }
+  state.from = 0;                              // the resolved byte is still captured
 
   while (i < n) {
     if (state.mode === M_STRING) {
@@ -169,14 +206,15 @@ function scanChunk(bytes, base, state, onStatement) {
       if (q < 0) {
         var run = 0, tail = n - 1;
         while (tail >= 0 && bytes[tail] === BSLASH) { run++; tail--; }
-        state.carryBackslashes = run;
+        state.carryBackslashes = run + (tail < 0 ? state.carryBackslashes : 0);
         i = n;
         break;
       }
-      if (state.quote !== BTICK) {             // backslash escapes, MySQL style
+      if (state.escaping) {
         var slashes = 0, k = q - 1;
         while (k >= 0 && bytes[k] === BSLASH) { slashes++; k--; }
         if (k < 0) slashes += state.carryBackslashes;
+        state.carryBackslashes = 0;
         if (slashes % 2 === 1) { i = q + 1; continue; }
       }
       state.carryBackslashes = 0;
@@ -201,9 +239,30 @@ function scanChunk(bytes, base, state, onStatement) {
 
     if (state.mode === M_BLOCK) {
       var star = bytes.indexOf(STAR, i);
-      if (star < 0 || star + 1 >= n) { i = n; break; }
+      if (star < 0) { i = n; break; }
+      if (star + 1 >= n) { state.pendingStar = true; i = n; break; }
       if (bytes[star + 1] === SLASH) { state.mode = M_CODE; i = star + 2; continue; }
       i = star + 1;
+      continue;
+    }
+
+    if (state.mode === M_COPY) {
+      if (state.copyStage === C_INSIDE || state.copyStage === C_HEADER) {
+        var eol = bytes.indexOf(NL, i);
+        if (eol < 0) { i = n; break; }
+        i = eol + 1;
+        state.lineStart = base + i;
+        if (state.copyStage === C_HEADER) state.copy.start = state.lineStart;
+        state.copyStage = C_LINE_START;
+        continue;
+      }
+      var c = bytes[i];
+      if (state.copyStage === C_LINE_START && c === BSLASH) { state.copyStage = C_SLASH; i++; }
+      else if (state.copyStage === C_SLASH && c === DOT) { state.copyStage = C_DOT; i++; }
+      else if (state.copyStage === C_DOT && (c === NL || c === CR)) {
+        finishCopy(state, state.lineStart);
+        state.from = i;
+      } else state.copyStage = C_INSIDE;       // an ordinary row, re-read from here
       continue;
     }
 
@@ -218,7 +277,7 @@ function scanChunk(bytes, base, state, onStatement) {
     } else if (b === SLASH) {
       if (i + 1 >= n) { state.pendingByte = SLASH; i = n; break; }
       if (bytes[i + 1] === STAR) { state.mode = M_BLOCK; i += 2; continue; }
-    } else if (b === HASH) {
+    } else if (b === HASH && backslashEscapes) {
       state.mode = M_LINE;
       i++;
       continue;
@@ -229,10 +288,16 @@ function scanChunk(bytes, base, state, onStatement) {
     if (b === QUOTE || b === DQUOTE || b === BTICK) {
       state.mode = M_STRING;
       state.quote = b;
+      state.escaping = b !== BTICK && (backslashEscapes || (b === QUOTE && isEscapePrefix(
+        i > 0 ? bytes[i - 1] : state.last,
+        i > 1 ? bytes[i - 2] : i === 1 ? state.last : state.beforeLast)));
       i++;
     } else if (b === SEMI) {
       capture(state, bytes, i);
-      if (state.stmtStart >= 0) onStatement(state.stmtStart, base + i, capturedText(state));
+      if (state.stmtStart >= 0) {
+        state.copy = onStatement(state.stmtStart, base + i, capturedText(state)) || null;
+        if (state.copy) { state.mode = M_COPY; state.copyStage = C_HEADER; }
+      }
       state.stmtStart = -1;
       state.capturing = false;
       state.pieces = null;
@@ -245,18 +310,48 @@ function scanChunk(bytes, base, state, onStatement) {
 
   capture(state, bytes, n);
   state.from = 0;
+  state.beforeLast = n > 1 ? bytes[n - 2] : state.last;
+  state.last = bytes[n - 1];
+}
+
+// The E in E'...' turns backslash escapes on in standard SQL, unless it is only
+// the last letter of a longer word.
+function isEscapePrefix(byte, before) {
+  return (byte === 69 || byte === 101) && !(
+    (before >= 48 && before <= 57) || (before >= 65 && before <= 90) ||
+    (before >= 97 && before <= 122) || before === 95 || before === 36);
+}
+
+function finishCopy(state, end) {
+  var block = state.copy;
+  state.copy = null;
+  state.mode = M_CODE;
+  if (block.skip || !(end > block.start)) return;
+  block.table.spans.push({ start: block.start, end: end, columns: block.columns, copy: true });
+  block.table.bytes += end - block.start;
 }
 
 // ---------------------------------------------------------------- DDL parsing
 
 var IDENT = "(?:`[^`]+`|\"[^\"]+\"|\\[[^\\]]+\\]|[\\w$]+)";
 var QUALIFIED = IDENT + "(?:\\s*\\.\\s*" + IDENT + ")*";
+var QUALIFIED_ONLY = new RegExp("^" + QUALIFIED + "$");
 var CREATE_RE = new RegExp("^\\s*CREATE\\s+(?:TEMPORARY\\s+|UNLOGGED\\s+)?TABLE\\s+(?:IF\\s+NOT\\s+EXISTS\\s+)?(" + QUALIFIED + ")\\s*\\(", "i");
 var INSERT_RE = new RegExp("^\\s*INSERT\\s+(?:LOW_PRIORITY\\s+|DELAYED\\s+|HIGH_PRIORITY\\s+|IGNORE\\s+)*INTO\\s+(" + QUALIFIED + ")\\s*(\\([^()]*\\))?\\s*VALUES\\s*", "i");
 var ALTER_RE = new RegExp("^\\s*ALTER\\s+TABLE\\s+(?:ONLY\\s+)?(" + QUALIFIED + ")\\s+", "i");
+var COPY_RE = new RegExp("^\\s*COPY\\s+(" + QUALIFIED + ")\\s*(\\([^()]*\\))?\\s*FROM\\s+STDIN\\b([\\s\\S]*)$", "i");
+var COPY_OTHER_FORMAT_RE = /\b(?:CSV|BINARY|DELIMITER|NULL)\b/i;
 var CONSTRAINT_PREFIX = new RegExp("^CONSTRAINT\\s+" + IDENT + "\\s+", "i");
 var COLUMN_HEAD = new RegExp("^(" + IDENT + ")\\s*([\\s\\S]*)$");
-var CONSTRAINT_START = /^(primary|unique|key|index|foreign|constraint|check|fulltext|spatial|exclude|period)\b/i;
+/* What starts a table-level constraint rather than a column. KEY, INDEX and the
+ * like are also legal column names, so `KEY name (column)` has to be told apart
+ * from a column such as `key varchar(255)`. Quoted names never match. */
+var CONSTRAINT_START = new RegExp(
+  "^(?:(?:PRIMARY\\s+KEY|FOREIGN\\s+KEY|UNIQUE|CONSTRAINT|PERIOD\\s+FOR" +
+  "|(?:FULLTEXT|SPATIAL)\\s+(?:KEY|INDEX))\\b" +
+  "|CHECK\\s*\\(|EXCLUDE\\s*(?:USING\\b|\\()" +
+  "|(?:KEY|INDEX|FULLTEXT|SPATIAL)\\b\\s*(?:" + IDENT + ")?\\s*(?:USING\\s+\\w+\\s*)?" +
+  "\\((?!\\s*(?:\\d+\\s*[,)]|MAX\\s*\\)|')))", "i");
 var PK_RE = /PRIMARY\s+KEY\s*\(([^)]*)\)/i;
 var UNIQUE_RE = /UNIQUE\s+(?:KEY|INDEX)?\s*\w*\s*\(([^)]*)\)/i;
 var TYPE_RE = /^([A-Za-z][\w ]*?)\s*(\([^)]*\))?(?:\s|$)/;
@@ -270,40 +365,82 @@ function inlineRefRe() {
   return new RegExp("\\bREFERENCES\\s+(" + QUALIFIED + ")\\s*(?:\\(([^)]*)\\))?", "i");
 }
 
+// Given the index of an opening quote, the index just past its closing one.
+function skipString(text, i) {
+  var quote = text[i];
+  var escapes = quote !== "`" && (backslashEscapes || (quote === "'" && i > 0 &&
+    isEscapePrefix(text.charCodeAt(i - 1), i > 1 ? text.charCodeAt(i - 2) : 0)));
+  for (i++; i < text.length; i++) {
+    if (escapes && text[i] === "\\") i++;
+    else if (text[i] === quote) {
+      if (quote !== "`" && text[i + 1] === quote) i++;
+      else return i + 1;
+    }
+  }
+  return text.length;
+}
+
+function isQuote(c) { return c === "'" || c === '"' || c === "`"; }
+
+// The index just past a comment starting at i, or i when there is none.
+function skipComment(text, i) {
+  var end = i;
+  if ((text[i] === "-" && text[i + 1] === "-") || (text[i] === "#" && backslashEscapes)) {
+    end = text.indexOf("\n", i);
+  } else if (text[i] === "/" && text[i + 1] === "*") {
+    end = text.indexOf("*/", i + 2);
+    if (end >= 0) end += 2;
+  }
+  return end < 0 ? text.length : end;
+}
+
+function stripComments(text) {
+  var out = "", kept = 0, i = 0;
+  while (i < text.length) {
+    if (isQuote(text[i])) { i = skipString(text, i); continue; }
+    var end = skipComment(text, i);
+    if (end === i) { i++; continue; }
+    out += text.slice(kept, i) + " ";
+    kept = i = end;
+  }
+  return out + text.slice(kept);
+}
+
+// Empty every '...' string, so words inside one say nothing about a column.
+function blankStrings(text) {
+  var out = "", kept = 0, i = 0;
+  while (i < text.length) {
+    if (!isQuote(text[i])) { i++; continue; }
+    var end = skipString(text, i);
+    if (text[i] === "'") { out += text.slice(kept, i) + "''"; kept = end; }
+    i = end;
+  }
+  return out + text.slice(kept);
+}
+
 function splitTopLevel(body) {
   var items = [];
-  var depth = 0, quote = 0, start = 0;
-  for (var i = 0; i < body.length; i++) {
+  var depth = 0, start = 0, i = 0;
+  while (i < body.length) {
     var c = body[i];
-    if (quote) {
-      if (c === "\\") { i++; continue; }
-      if (c === quote) {
-        if (body[i + 1] === quote) i++;
-        else quote = 0;
-      }
-      continue;
-    }
-    if (c === "'" || c === '"' || c === "`") quote = c;
-    else if (c === "(") depth++;
+    if (isQuote(c)) { i = skipString(body, i); continue; }
+    if (c === "(") depth++;
     else if (c === ")") depth--;
     else if (c === "," && depth === 0) { items.push(body.slice(start, i)); start = i + 1; }
+    i++;
   }
   items.push(body.slice(start));
   return items.map(function (item) { return item.trim(); }).filter(Boolean);
 }
 
-function matchParen(text, from) {
-  var depth = 1, quote = 0;
-  for (var i = from; i < text.length; i++) {
+function matchParen(text, i) {
+  var depth = 1;
+  while (i < text.length) {
     var c = text[i];
-    if (quote) {
-      if (c === "\\") { i++; continue; }
-      if (c === quote) { if (text[i + 1] === quote) i++; else quote = 0; }
-      continue;
-    }
-    if (c === "'" || c === '"' || c === "`") quote = c;
-    else if (c === "(") depth++;
+    if (isQuote(c)) { i = skipString(text, i); continue; }
+    if (c === "(") depth++;
     else if (c === ")") { depth--; if (!depth) return i; }
+    i++;
   }
   return text.length;
 }
@@ -331,7 +468,8 @@ function parseColumn(item, table) {
   var type = typeMatch
     ? (typeMatch[1] || "").trim() + (typeMatch[2] ? typeMatch[2].replace(/\s+/g, "") : "")
     : (rest.split(/\s+/)[0] || "");
-  var upper = rest.toUpperCase();
+  var bare = blankStrings(rest);
+  var upper = bare.toUpperCase();
 
   var column = {
     name: name,
@@ -346,7 +484,7 @@ function parseColumn(item, table) {
   if (def) column.default = def[1];
   if (column.is_pk && table.primary_key.indexOf(name) === -1) table.primary_key.push(name);
 
-  var ref = inlineRefRe().exec(rest);
+  var ref = inlineRefRe().exec(bare);
   if (ref) {
     table.foreign_keys.push({
       columns: [name],
@@ -390,6 +528,7 @@ function parseConstraint(item, table) {
 }
 
 function parseCreate(text) {
+  text = stripComments(text);
   var head = CREATE_RE.exec(text);
   if (!head) return null;
   var table = blankTable(unquote(head[1]));
@@ -397,8 +536,7 @@ function parseCreate(text) {
   var body = text.slice(bodyStart, matchParen(text, bodyStart));
 
   splitTopLevel(body).forEach(function (item) {
-    var first = item.split(/\s+/)[0].replace(/^[`"\[]/, "");
-    if (CONSTRAINT_START.test(first)) parseConstraint(item, table);
+    if (CONSTRAINT_START.test(item)) parseConstraint(item, table);
     else parseColumn(item, table);
   });
 
@@ -409,6 +547,7 @@ function parseCreate(text) {
 }
 
 function applyAlter(text) {
+  text = stripComments(text);
   var head = ALTER_RE.exec(text);
   if (!head) return;
   var table = byName[lower(unquote(head[1]))];
@@ -446,8 +585,18 @@ function ensureTable(name) {
   return byName[key];
 }
 
+// Rows arriving for a table with no known columns name them, if they can.
+function adoptColumns(table, columns) {
+  if (!columns || table.columns.length) return;
+  table.columns = columns.map(function (name) {
+    return { name: name, type: "?", nullable: true, default: null,
+             is_pk: false, is_unique: false, auto_increment: false };
+  });
+}
+
+// Returns a block for the scanner to fill when the statement opens COPY data.
 function handleStatement(start, semicolon, text) {
-  if (CREATE_RE.test(text)) {
+  if (/^\s*CREATE\b/i.test(text)) {
     var parsed = parseCreate(text);
     if (!parsed) return;
     var key = lower(parsed.name);
@@ -469,18 +618,22 @@ function handleStatement(start, semicolon, text) {
     var prefix = text.slice(0, insert.index + insert[0].length);
     var payloadStart = start + byteLength(prefix);
     var columns = insert[2] ? splitIdentifiers(insert[2].slice(1, -1)) : null;
-    if (columns && !table.columns.length) {
-      table.columns = columns.map(function (name) {
-        return { name: name, type: "?", nullable: true, default: null,
-                 is_pk: false, is_unique: false, auto_increment: false };
-      });
-    }
+    adoptColumns(table, columns);
     table.spans.push({ start: payloadStart, end: semicolon, columns: columns });
     table.bytes += semicolon - payloadStart;
     return;
   }
 
-  if (ALTER_RE.test(text)) applyAlter(text);
+  var copy = COPY_RE.exec(text);
+  if (copy) {
+    var target = ensureTable(unquote(copy[1]));
+    var names = copy[2] ? splitIdentifiers(copy[2].slice(1, -1)) : null;
+    adoptColumns(target, names);
+    // Only the text format is read, which is the one pg_dump writes.
+    return { table: target, columns: names, start: Infinity, skip: COPY_OTHER_FORMAT_RE.test(copy[3]) };
+  }
+
+  if (/^\s*ALTER\b/i.test(text)) applyAlter(text);
 }
 
 // ---------------------------------------------------------------- row reading
@@ -495,21 +648,28 @@ function findTuples(bytes, base, from, to, limit) {
   var complete = from;
 
   while (i < hi && spans.length < limit) {
-    while (i < hi && bytes[i] !== OPEN) i++;
+    while (i < hi && bytes[i] !== OPEN) i = skipCommentBytes(bytes, i, hi);
     if (i >= hi) break;
     var start = i + 1;
-    var depth = 1, quote = 0, j = start;
+    var depth = 1, quote = 0, escapes = true, j = start;
     while (j < hi) {
       var b = bytes[j];
       if (quote) {
-        if (b === BSLASH) { j += 2; continue; }
+        if (b === BSLASH && escapes) { j += 2; continue; }
         if (b === quote) {
           if (j + 1 < hi && bytes[j + 1] === quote) { j += 2; continue; }
           quote = 0;
         }
-      } else if (b === QUOTE || b === DQUOTE) quote = b;
-      else if (b === OPEN) depth++;
+      } else if (b === QUOTE || b === DQUOTE) {
+        quote = b;
+        escapes = backslashEscapes ||
+          (b === QUOTE && isEscapePrefix(bytes[j - 1], bytes[j - 2]));
+      } else if (b === OPEN) depth++;
       else if (b === CLOSE) { depth--; if (!depth) break; }
+      else if (b === DASH || b === SLASH || b === HASH) {
+        j = skipCommentBytes(bytes, j, hi);
+        continue;
+      }
       j++;
     }
     if (j >= hi) break;                    // tuple truncated by this window
@@ -520,6 +680,39 @@ function findTuples(bytes, base, from, to, limit) {
   return { spans: spans, next: complete };
 }
 
+// The index just past the comment at i, or past the single byte when none is.
+function skipCommentBytes(bytes, i, hi) {
+  var b = bytes[i], end;
+  if ((b === DASH && bytes[i + 1] === DASH) || (b === HASH && backslashEscapes)) {
+    end = bytes.indexOf(NL, i);
+    return end < 0 || end >= hi ? hi : end + 1;
+  }
+  if (b === SLASH && bytes[i + 1] === STAR) {
+    end = i + 2;
+    while (end + 1 < hi && !(bytes[end] === STAR && bytes[end + 1] === SLASH)) end++;
+    return end + 1 < hi ? end + 2 : hi;
+  }
+  return i + 1;
+}
+
+// The lines of a COPY block inside [from, to). `last` marks the final window,
+// whose closing line may have no newline after it.
+function findLines(bytes, base, from, to, last) {
+  var spans = [];
+  var i = from - base;
+  var hi = Math.min(bytes.length, to - base);
+  while (i < hi) {
+    var nl = bytes.indexOf(NL, i);
+    if (nl < 0 || nl >= hi) {
+      if (last) { spans.push([base + i, base + hi]); i = hi; }
+      break;
+    }
+    spans.push([base + i, base + nl]);
+    i = nl + 1;
+  }
+  return { spans: spans, next: base + i };
+}
+
 var ESCAPES = { n: "\n", r: "\r", t: "\t", "0": "\0", Z: "\x1a", b: "\b" };
 
 function coerce(raw) {
@@ -528,14 +721,15 @@ function coerce(raw) {
   var upper = token.toUpperCase();
   if (upper === "NULL") return null;
   if (upper === "TRUE" || upper === "FALSE") return upper === "TRUE";
+  var escapes = backslashEscapes;
+  if (!escapes && /^e'/i.test(token)) { escapes = true; token = token.slice(1); }
   if (token.length >= 2 && token[0] === "'" && token[token.length - 1] === "'") {
-    var inner = token.slice(1, -1).replace(/''/g, "'");
-    if (inner.indexOf("\\") !== -1) {
-      inner = inner.replace(/\\([\s\S])/g, function (match, ch) {
-        return Object.prototype.hasOwnProperty.call(ESCAPES, ch) ? ESCAPES[ch] : ch;
-      });
-    }
-    return inner;
+    var inner = token.slice(1, -1);
+    if (!escapes) return inner.replace(/''/g, "'");
+    return inner.replace(/\\([\s\S])|''/g, function (match, ch) {
+      if (ch === undefined) return "'";
+      return Object.prototype.hasOwnProperty.call(ESCAPES, ch) ? ESCAPES[ch] : ch;
+    });
   }
   if (token.length >= 2 && token[0] === '"' && token[token.length - 1] === '"') {
     return token.slice(1, -1).replace(/""/g, '"');
@@ -543,29 +737,45 @@ function coerce(raw) {
   if (/^[-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?$/.test(token)) {
     var value = Number(token);
     // Keep the dump's text when it would not round-trip, so DECIMAL(10,2)
-    // 49.00 is not displayed as 49.
+    // 49.00 is not displayed as 49 and a huge id keeps its last digits.
+    if (Number.isInteger(value) && Math.abs(value) > 9007199254740992) return token;
     return String(value) === token ? value : token;
   }
   return token;
 }
 
 function parseTuple(text) {
+  if (/--|\/\*|#/.test(text)) text = stripComments(text);
   var values = [];
-  var depth = 0, quote = 0, start = 0;
-  for (var i = 0; i < text.length; i++) {
+  var depth = 0, start = 0, i = 0;
+  while (i < text.length) {
     var c = text[i];
-    if (quote) {
-      if (c === "\\") { i++; continue; }
-      if (c === quote) { if (text[i + 1] === quote) i++; else quote = 0; }
-      continue;
-    }
-    if (c === "'" || c === '"') quote = c;
-    else if (c === "(") depth++;
+    if (c === "'" || c === '"') { i = skipString(text, i); continue; }
+    if (c === "(") depth++;
     else if (c === ")") depth--;
     else if (c === "," && depth === 0) { values.push(coerce(text.slice(start, i))); start = i + 1; }
+    i++;
   }
   values.push(coerce(text.slice(start)));
   return values;
+}
+
+var COPY_ESCAPES = { b: "\b", f: "\f", n: "\n", r: "\r", t: "\t", v: "\v" };
+
+// One line of COPY text format: tab separated, with \N for NULL.
+function parseCopyLine(text) {
+  return text.replace(/\r$/, "").split("\t").map(function (value) {
+    if (value === "\\N") return null;
+    return value.replace(/\\([\s\S])/g, function (match, ch) {
+      return Object.prototype.hasOwnProperty.call(COPY_ESCAPES, ch) ? COPY_ESCAPES[ch] : ch;
+    });
+  });
+}
+
+function decodeRow(bytes, insertSpan, columns) {
+  var text = decoder.decode(bytes);
+  return alignRow(insertSpan.copy ? parseCopyLine(text) : parseTuple(text),
+    insertSpan.columns, columns);
 }
 
 function alignRow(values, segmentColumns, columns) {
@@ -623,7 +833,9 @@ async function walkRows(table, startSpan, startOffset, visit, shouldStop) {
       if (shouldStop && shouldStop()) return { spanIndex: spanIndex, offset: from, stopped: true };
       var to = Math.min(from + window, span.end);
       var bytes = await readBytes(from, to);
-      var found = findTuples(bytes, from, from, to, Infinity);
+      var found = span.copy
+        ? findLines(bytes, from, from, to, to >= span.end)
+        : findTuples(bytes, from, from, to, Infinity);
 
       for (var i = 0; i < found.spans.length; i++) {
         if (visit(found.spans[i], bytes, from, span, spanIndex) === false) {
@@ -700,9 +912,7 @@ async function readPage(table, page, pageSize) {
   await walkRows(table, start.spanIndex, start.offset, function (span, bytes, base, insertSpan, spanIndex) {
     if (index >= target) {
       if (firstByte === null) firstByte = span[0];
-      rows.push(alignRow(
-        parseTuple(decoder.decode(bytes.subarray(span[0] - base, span[1] - base))),
-        insertSpan.columns, columns));
+      rows.push(decodeRow(bytes.subarray(span[0] - base, span[1] - base), insertSpan, columns));
       lastByte = span[1];
       if (rows.length >= pageSize) {
         endPosition = { spanIndex: spanIndex, offset: span[1] + 1 };
@@ -735,7 +945,7 @@ async function searchRows(table, needleText, id) {
   await walkRows(table, 0, 0, function (span, bytes, base, insertSpan) {
     scanned = span[1];
     if (foldedIndexOf(bytes, needle, span[0] - base, span[1] - base) !== -1) {
-      matches.push({ span: span, columns: insertSpan.columns });
+      matches.push({ span: span, source: insertSpan });
       if (matches.length >= SEARCH_CAP) return false;
     }
     var now = Date.now();
@@ -771,7 +981,7 @@ async function rowsFor(message) {
     var slice = matches.slice((page - 1) * pageSize, page * pageSize);
     for (var i = 0; i < slice.length; i++) {
       var bytes = await readBytes(slice[i].span[0], slice[i].span[1]);
-      rows.push(alignRow(parseTuple(decoder.decode(bytes)), slice[i].columns, columns));
+      rows.push(decodeRow(bytes, slice[i].source, columns));
     }
     hasMore = page * pageSize < total;
   } else {
@@ -830,7 +1040,7 @@ async function buildIndex(message) {
 
   await walkRows(table, 0, 0, function (span, bytes, base, insertSpan, spanIndex) {
     if (count % stride === 0) {
-      offsets.push(span[0] - 1);
+      offsets.push(insertSpan.copy ? span[0] : span[0] - 1);   // a tuple's paren
       spanIds.push(spanIndex);
       if (offsets.length > CHECKPOINT_CAP) {      // halve resolution, keep memory flat
         var thinnedOffsets = [], thinnedSpans = [];
@@ -908,6 +1118,8 @@ async function open(message) {
   cursors = Object.create(null);
   searches = Object.create(null);
 
+  backslashEscapes = detectBackslashEscapes(
+    decoder.decode(await readBytes(0, Math.min(DETECT_LIMIT, file.size))));
   var state = newScanState();
   var next = chunkReader(0, file.size);
   var scanned = 0;
@@ -924,6 +1136,8 @@ async function open(message) {
       self.postMessage({ t: "progress", schema: schemaPayload(true, scanned) });
     }
   }
+  // A block whose "\\." line is the very end of the file, or is missing.
+  if (state.copy) finishCopy(state, state.copyStage === C_DOT ? state.lineStart : file.size);
   self.postMessage({ t: "schema", id: message.id, schema: schemaPayload(false, file.size) });
 }
 

@@ -49,6 +49,9 @@ jobs:
           done
           echo "App did not start:" && cat uvicorn.log && exit 1
 
+      - name: Regression tests
+        run: python tests/test_regressions.py
+
       - name: Run Python parser over fixtures
         run: python tests/parity.py > py.json
 
@@ -57,6 +60,14 @@ jobs:
 
       - name: Compare parsers (parity check)
         run: python tests/parity_check.py py.json js.json
+
+      - name: Compare again with the worker reading a few bytes at a time
+        run: |
+          node tests/parity.js http://127.0.0.1:8811 --tiny > js.json
+          python tests/parity_check.py py.json js.json
+
+      - name: Browser checks
+        run: node tests/ui.js http://127.0.0.1:8811
 
       - name: Show server log on failure
         if: failure()

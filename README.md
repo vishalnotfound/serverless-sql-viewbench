@@ -75,6 +75,8 @@ uvicorn app:app --port 8811                    # in another terminal
 python tests/parity.py > py.json     # Python parser over every fixture
 node   tests/parity.js > js.json     # browser worker over the same fixtures
 python tests/parity_check.py py.json js.json
+python tests/test_regressions.py     # known answers for past bugs, and uploads
+node   tests/ui.js                   # the same for the page itself
 ```
 
 The JS side loads the worker from the running app (default
@@ -104,6 +106,11 @@ Interactive API docs are at `/api/docs`.
 ## Notes
 
 - Parsing is textual, so it never executes any SQL in the dump.
+- Rows come from `INSERT ... VALUES` and from PostgreSQL `COPY ... FROM stdin` in
+  text format, which is what `pg_dump` writes by default.
+- MySQL and standard SQL disagree on what a backslash in a string means. The
+  dialect is recognised from the first 64 KB; when nothing there settles it,
+  MySQL's rules are used.
 - Local files are read through `Blob.slice`, so memory stays flat no matter how
   large the dump is; only the current page is decoded.
 - A local file's exact row count is only known once that table has been walked,
